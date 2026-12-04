@@ -235,10 +235,13 @@ impl HostInput {
 
     fn gamepad_implemented(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if matches!(self, Self::Linux(_)) {
-            return true;
+        {
+            matches!(self, Self::Linux(_))
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn tick(&mut self) {
