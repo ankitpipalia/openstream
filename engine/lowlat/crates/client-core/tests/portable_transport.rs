@@ -1687,17 +1687,26 @@ async fn authenticated_relay_reorders_first_packet_behind_sixty_four_followers()
             .expect("reordered packet is authenticated");
         counters.push(packet.counter);
     }
-    let late = tokio::time::timeout(LIVENESS_TIMEOUT, receiver.recv())
-        .await
-        .expect("late reordered packet reaches the session");
-    assert!(matches!(
-        late,
-        Err(openstream_client_core::Error::Transport(
-            openstream_transport::Error::Protocol(openstream_protocol::Error::AuthenticationFailed)
-        ))
-    ));
     assert!(counters[0] < counters[63]);
     assert_eq!(counters[63] - counters[0], 63);
+
+    // The held first packet now arrives 64 counters behind the newest one the
+    // receiver accepted, outside the replay window. The session drops and
+    // counts it instead of failing, and delivers nothing for it. Anything the
+    // relay sent during setup was queued ahead of the followers, so it has
+    // been read by now and cannot be mistaken for this drop.
+    let dropped_before = receiver.stats().dropped_datagrams;
+    for _ in 0..16 {
+        let step = tokio::time::timeout(LIVENESS_TIMEOUT, receiver.recv_step())
+            .await
+            .expect("late reordered packet reaches the session")
+            .expect("a late packet does not end the session");
+        assert!(step.is_none(), "the late packet is not delivered");
+        if receiver.stats().dropped_datagrams > dropped_before {
+            break;
+        }
+    }
+    assert_eq!(receiver.stats().dropped_datagrams - dropped_before, 1);
 
     for _ in 0..64 {
         if sender
@@ -1727,6 +1736,17 @@ async fn authenticated_relay_reorders_first_packet_behind_sixty_four_followers()
         65
     );
 
+    // The session that dropped the late packet keeps delivering.
+    sender.queue(Kind::Video, 0, 0, b"after-late").unwrap();
+    sender.flush_outbound().await.unwrap();
+    let after = tokio::time::timeout(LIVENESS_TIMEOUT, receiver.recv())
+        .await
+        .expect("packet after the late one arrives")
+        .expect("packet after the late one is authenticated");
+    assert_eq!(after.payload, b"after-late");
+    assert!(after.counter > counters[63]);
+    assert_eq!(receiver.stats().dropped_datagrams - dropped_before, 1);
+
     sender.close().await.unwrap();
     receiver.close().await.unwrap();
     relay.stop().await;
@@ -1746,31 +1766,37 @@ async fn authenticated_relay_duplicates_ack_without_ack_of_ack() {
     assert_eq!(receiver.recv().await.unwrap().kind, Kind::Video);
     assert_eq!(receiver.recv().await.unwrap().kind, Kind::Video);
 
-    let mut replay_rejected = false;
+    // The relay forwards the first transport ACK twice, back to back. Drive
+    // the sender until the original lands; anything it read before that was
+    // queued ahead of the copy and cannot be mistaken for its drop.
     let mut after_first = sender.transport_delivery_snapshot(Instant::now());
     for _ in 0..32 {
-        let result = tokio::time::timeout(LIVENESS_TIMEOUT, sender.recv_step())
-            .await
-            .expect("second duplicate ACK arrives");
-        match result {
-            Ok(_) => {}
-            Err(openstream_client_core::Error::Transport(
-                openstream_transport::Error::Protocol(
-                    openstream_protocol::Error::AuthenticationFailed,
-                ),
-            )) => {
-                replay_rejected = true;
-            }
-            Err(error) => panic!("unexpected duplicate-ACK receive error: {error:?}"),
-        }
-        after_first = sender.transport_delivery_snapshot(Instant::now());
-        if replay_rejected && after_first.video.acknowledged_packets == 2 {
+        if after_first.video.acknowledged_packets > 0 {
             break;
         }
+        tokio::time::timeout(LIVENESS_TIMEOUT, sender.recv_step())
+            .await
+            .expect("first transport ACK arrives")
+            .expect("first transport ACK is authenticated");
+        after_first = sender.transport_delivery_snapshot(Instant::now());
     }
-    assert!(
-        replay_rejected,
-        "cipher rejects the duplicate encrypted ACK"
+    let dropped_before = sender.stats().dropped_datagrams;
+    for _ in 0..32 {
+        if sender.stats().dropped_datagrams > dropped_before
+            && after_first.video.acknowledged_packets == 2
+        {
+            break;
+        }
+        tokio::time::timeout(LIVENESS_TIMEOUT, sender.recv_step())
+            .await
+            .expect("duplicate transport ACK arrives")
+            .expect("a duplicate transport ACK does not end the session");
+        after_first = sender.transport_delivery_snapshot(Instant::now());
+    }
+    assert_eq!(
+        sender.stats().dropped_datagrams - dropped_before,
+        1,
+        "the replay window drops the duplicate encrypted ACK"
     );
     let after_second = sender.transport_delivery_snapshot(Instant::now());
     let stats = relay
