@@ -671,14 +671,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libvulkan1 mesa-vulkan-drivers
       - name: Install nightly
         run: rustup toolchain install nightly --component rust-src
+      - name: Show the GPU drivers kept resident
+        run: ls -l /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so /usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0 || true
       - name: Address sanitizer
+        # --no-fail-fast so one run reports every crate's findings, not just
+        # the first crate's. The runner keeps the Mesa drivers loaded for the
+        # life of each test executable; see the script for why.
         run: |
-          cargo +nightly test --workspace --all-features \
+          cargo +nightly test --workspace --all-features --no-fail-fast \
             -Z build-std --target x86_64-unknown-linux-gnu \
             -- --test-threads=1
         env:
           RUSTFLAGS: -Z sanitizer=address
           RUSTDOCFLAGS: -Z sanitizer=address
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/engine/lowlat/scripts/asan-resident-gpu-drivers.sh
 
   alpine-musl:
     name: Alpine/musl validation
