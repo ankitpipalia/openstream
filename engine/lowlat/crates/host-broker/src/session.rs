@@ -22,7 +22,7 @@ use std::time::Duration;
 use openstream_host_ipc::grant::SessionGrant;
 use openstream_host_ipc::lifecycle::Seat;
 use openstream_host_ipc::peercred::PeerIdentity;
-use openstream_host_ipc::protocol::{BrokerEvent, PROTOCOL_VERSION, ServiceRequest};
+use openstream_host_ipc::protocol::{BrokerEvent, CaptureParams, PROTOCOL_VERSION, ServiceRequest};
 use openstream_host_ipc::token::{Capabilities, NO_GRANT, SessionToken};
 use openstream_host_ipc::transport::{recv_request, send_event};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -40,10 +40,23 @@ pub mod code {
     /// issue, or none at all. Distinct from a protocol violation: the message
     /// was well formed, the authority behind it was not.
     pub const UNAUTHORISED: u16 = 12;
+    /// `CaptureError`: the approval verified, but the session's grant does not
+    /// include capture -- the operator's ceiling, the approval or the request
+    /// left it out -- so the screen was not opened. Distinct from
+    /// [`UNAUTHORISED`]: the authority is genuine and does not allow this.
+    pub const NOT_GRANTED: u16 = 13;
     /// `Closed`: the service asked to close the capture.
     pub const CLOSED_ON_REQUEST: u16 = 0;
     /// `Closed`: the service is shutting the broker connection down.
     pub const CLOSED_ON_SHUTDOWN: u16 = 1;
+    /// `Closed`: the approval the capture ran under has expired, so the
+    /// broker closed it on its own and stopped honouring the session's
+    /// capability. Carrying on takes a fresh approval and a fresh capability.
+    pub const CLOSED_ON_EXPIRY: u16 = 2;
+    /// `Closed`: a re-open was refused, and the capture it would have
+    /// replaced was closed with it. Sent just before the `CaptureError` that
+    /// says why the re-open was refused.
+    pub const CLOSED_ON_REFUSAL: u16 = 3;
 }
 
 /// The broker's standing policy: the absolute capability ceiling it will ever
@@ -51,7 +64,8 @@ pub mod code {
 #[derive(Debug, Clone, Copy)]
 pub struct BrokerPolicy {
     /// The most any session may ever be granted, before the per-seat clamp
-    /// narrows it further. Defaults to everything the broker models.
+    /// narrows it further. Defaults to nothing, under which every capture is
+    /// refused.
     pub ceiling: Capabilities,
     /// How often [`serve_connection`] polls the source for frames. Small, for
     /// low latency; the source itself paces real frame production.
@@ -290,6 +304,9 @@ fn system_now_ms() -> u64 {
 /// they did not write, and the failure they would notice is the one where it is
 /// *narrower* than intended, not wider.
 ///
+/// A ceiling without `capture` refuses every session, because opening a
+/// capture is using it: `keyboard,mouse` alone allows nothing.
+///
 /// This is read from the root broker's own environment, which is set by its
 /// systemd unit. The machine service runs as a different, unprivileged user and
 /// cannot write it -- which is the whole point: the ceiling has to come from
@@ -345,6 +362,46 @@ fn effective_grant(requested: Capabilities, ceiling: Capabilities, seat: Seat) -
     requested.clamped_to(ceiling).clamped_to(seat_ceiling(seat))
 }
 
+/// Which narrowing step left capture out of a session's grant, worded for the
+/// operator reading the refusal: the usual cause is a setting they can change.
+fn why_no_capture(
+    ceiling: Capabilities,
+    approved: Capabilities,
+    requested: Capabilities,
+) -> &'static str {
+    if !ceiling.contains(Capabilities::CAPTURE) {
+        "the operator's ceiling (OPENSTREAM_BROKER_CEILING) does not include capture"
+    } else if !approved.contains(Capabilities::CAPTURE) {
+        "the session's approval does not include capture"
+    } else if !requested.contains(Capabilities::CAPTURE) {
+        "the service did not ask for capture"
+    } else {
+        "the seat does not allow capture"
+    }
+}
+
+/// Why an `OpenCapture` was refused: the code and message the service is
+/// sent.
+///
+/// A type of its own so a refusal cannot be confused with a device failure.
+/// Both reach the service as a `CaptureError`, but only a refusal says the
+/// connection is not entitled to what it asked for, and only a refusal tears
+/// down what the connection was already running.
+#[derive(Debug)]
+struct Refusal {
+    code: u16,
+    message: String,
+}
+
+impl Refusal {
+    fn new(code: u16, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 /// The synchronous broker state machine for one service connection.
 pub struct BrokerSession {
     policy: BrokerPolicy,
@@ -380,6 +437,16 @@ pub struct BrokerSession {
     /// verified. A token is bound to it, so a capability cannot outlive the
     /// approval that produced it.
     session_id: Option<String>,
+    /// When the approval the capability was last issued or re-affirmed under
+    /// stops being valid, in wall-clock milliseconds. `None` while no
+    /// capability is held.
+    ///
+    /// An approval is verified when a capture is opened, but the connection
+    /// can stay up long after that. This bounds everything the capability
+    /// does in the meantime -- streaming, input, seat switches -- by the same
+    /// window, and the first frame poll or request after it closes the
+    /// capture and revokes the capability.
+    approval_expires_at_ms: Option<u64>,
     /// Supplies "now" for expiry checks. A field so a test can move the clock
     /// without sleeping, and so the production value is named in one place.
     now_ms: Box<dyn FnMut() -> u64 + Send>,
@@ -413,6 +480,7 @@ impl std::fmt::Debug for BrokerSession {
             .field("granted_session", &self.grant.is_some())
             .field("authority", &self.authority)
             .field("approved_session", &self.session_id)
+            .field("approval_expires_at_ms", &self.approval_expires_at_ms)
             .finish_non_exhaustive()
     }
 }
@@ -488,6 +556,7 @@ impl BrokerSession {
             connection,
             approved_capabilities: Capabilities::none(),
             session_id: None,
+            approval_expires_at_ms: None,
             now_ms,
         }
     }
@@ -569,6 +638,177 @@ impl BrokerSession {
         token_id != NO_GRANT && self.grant.is_some_and(|grant| grant.id() == token_id)
     }
 
+    /// Decide whether an `OpenCapture` may go ahead. When it may, the
+    /// connection is bound to the approval and the capability it will run
+    /// under is returned. When it may not, the [`Refusal`] says why, and
+    /// [`Self::refuse_open`] deals with whatever was already running.
+    fn authorise_open(
+        &mut self,
+        token_id: u128,
+        approval: &[u8],
+        requested: Capabilities,
+        params: CaptureParams,
+    ) -> Result<SessionToken, Refusal> {
+        // Either "issue me a capability" or "here is the one you
+        // issued". Anything else is a service naming a capability it
+        // was not given.
+        if token_id != NO_GRANT && !self.authorised(token_id) {
+            return Err(Refusal::new(code::UNAUTHORISED, "unknown session grant"));
+        }
+        // The approval is checked on every OpenCapture, including one
+        // that presents an already-issued capability: a re-open is a
+        // fresh claim about what the peer may do, and a capability
+        // whose approval has since expired must not keep working.
+        let approved = self
+            .verify_approval(approval)
+            .map_err(|message| Refusal::new(code::UNAUTHORISED, message))?;
+        // One connection serves one approved session. A second
+        // approval naming a different session on the same connection
+        // would let a service collect capabilities across approvals.
+        if let Some(existing) = &self.session_id
+            && existing != &approved.session_id
+        {
+            return Err(Refusal::new(
+                code::UNAUTHORISED,
+                "this connection is serving a different session",
+            ));
+        }
+
+        // Four ceilings, narrowest wins: what the operator allows on
+        // this machine, what the seat can ever expose, what the
+        // approval actually granted, and what the service asked for.
+        let ceiling = effective_grant(approved.capabilities, self.policy.ceiling, params.seat);
+        let granted = requested.clamped_to(ceiling);
+        // Opening a capture is using the capture capability: what
+        // leaves here is the screen. So a grant without it is refused
+        // before the source is opened, the session bound or a
+        // capability issued. This used to compute the grant and then
+        // open the source regardless, so a broker whose operator had
+        // granted nothing -- the default, with no ceiling set --
+        // streamed the screen to any approved session.
+        if !granted.contains(Capabilities::CAPTURE) {
+            let reason = why_no_capture(self.policy.ceiling, approved.capabilities, requested);
+            eprintln!("openstream-host-broker: refusing capture; {reason}");
+            return Err(Refusal::new(
+                code::NOT_GRANTED,
+                format!("capture is not granted: {reason}"),
+            ));
+        }
+        self.session_id = Some(approved.session_id.clone());
+        let grant = match self.grant {
+            Some(existing) => existing,
+            None => {
+                let id = self.tokens.next_id();
+                if id == NO_GRANT {
+                    return Err(Refusal::new(
+                        code::UNAUTHORISED,
+                        "could not issue a session grant",
+                    ));
+                }
+                let issued = SessionToken::grant(id, requested, ceiling);
+                self.grant = Some(issued);
+                issued
+            }
+        };
+        self.requested = requested;
+        self.approved_capabilities = approved.capabilities;
+        // The capability runs under the approval it was last opened with, so
+        // that approval's window is the one enforced from here on. A re-open
+        // under a later approval for the same session moves the end out; one
+        // under a shorter approval brings it in.
+        self.approval_expires_at_ms = Some(approved.expires_at_ms);
+        self.seat = params.seat;
+        self.granted = granted;
+        Ok(grant)
+    }
+
+    /// Answer a refused `OpenCapture`: close whatever this connection was
+    /// running, revoke its capability, and report the refusal.
+    ///
+    /// Tearing down is deliberate. A re-open replaces the running capture and
+    /// re-asserts the authority behind it, and every refusal here is a failure
+    /// of that authority: an approval that has expired, a forged or
+    /// misaddressed one, one for a different session, a capability the broker
+    /// never issued, or a grant without capture. Leaving the earlier capture
+    /// up would keep the screen streaming, and the capability injecting, on
+    /// the strength of an earlier claim the connection has just failed to
+    /// repeat -- and, where the approval has expired, past the end of the
+    /// approval itself.
+    ///
+    /// It costs a legitimate service nothing it would have kept. Only this
+    /// connection's own peer can send a request on it, so a refusal cannot be
+    /// used to stop anybody else's capture, and the machine service ends its
+    /// session on any `CaptureError` anyway. The connection stays bound to its
+    /// session and its lease is untouched, so the holder may still open again
+    /// with `NO_GRANT` and a valid approval, and is issued a new capability.
+    ///
+    /// A device failure is not a refusal and does not come here: the approval
+    /// still stands, so its capability is kept.
+    fn refuse_open<F: FrameSource>(
+        &mut self,
+        refusal: Refusal,
+        frames: &mut F,
+    ) -> Vec<BrokerEvent> {
+        if self.capturing {
+            eprintln!(
+                "openstream-host-broker: closing the running capture; its re-open was refused"
+            );
+        }
+        let mut events: Vec<BrokerEvent> = self
+            .revoke(frames, code::CLOSED_ON_REFUSAL)
+            .into_iter()
+            .collect();
+        events.push(BrokerEvent::CaptureError {
+            code: refusal.code,
+            message: refusal.message,
+        });
+        events
+    }
+
+    /// Once the approval the capability runs under has expired, close the
+    /// capture and revoke the capability. Returns the `Closed` to send when a
+    /// capture was running.
+    ///
+    /// The boundary is the one [`SessionGrant::decode_and_verify`] uses: an
+    /// approval is good up to and including its `expires_at_ms`, so the
+    /// capability is honoured for exactly as long as its approval would still
+    /// verify. Only the end of the window is checked here. The start was
+    /// checked when the approval was verified, and a wall clock stepped back
+    /// since then does not make that approval any less genuine.
+    fn expire_lapsed_approval<F: FrameSource>(&mut self, frames: &mut F) -> Option<BrokerEvent> {
+        let expires_at_ms = self.approval_expires_at_ms?;
+        if (self.now_ms)() <= expires_at_ms {
+            return None;
+        }
+        eprintln!(
+            "openstream-host-broker: the session's approval has expired; closing its capture and \
+             revoking its capability"
+        );
+        self.revoke(frames, code::CLOSED_ON_EXPIRY)
+    }
+
+    /// Close the capture if one is running, and stop honouring the
+    /// capability. Returns `Closed { reason }` when there was a capture to
+    /// close, and nothing otherwise.
+    ///
+    /// The session binding and the server's lease stay. The connection still
+    /// serves only the session it was approved for, and the holder may still
+    /// present a valid approval for that session, which is how it is issued a
+    /// new capability; the lease keeps any other connection from doing the
+    /// same in the meantime.
+    fn revoke<F: FrameSource>(&mut self, frames: &mut F, reason: u16) -> Option<BrokerEvent> {
+        let was_capturing = self.capturing;
+        if was_capturing {
+            frames.close();
+        }
+        self.capturing = false;
+        self.grant = None;
+        self.granted = Capabilities::none();
+        self.approved_capabilities = Capabilities::none();
+        self.approval_expires_at_ms = None;
+        was_capturing.then_some(BrokerEvent::Closed { reason })
+    }
+
     /// Whether the connection should be closed (shutdown, or a fatal protocol
     /// error). The async wrapper checks this after each request.
     #[must_use]
@@ -596,6 +836,29 @@ impl BrokerSession {
         if !self.handshaken {
             return self.handle_handshake(request);
         }
+        // The approval's window is enforced before the request is looked at,
+        // so nothing is done under an approval that has run out. By the time a
+        // request is dispatched, an expired capture has been closed and its
+        // capability revoked, and the request is judged on what is left: input
+        // under the old capability is dropped, a switch is refused, and a
+        // re-open has to ask afresh, with `NO_GRANT` and a valid approval.
+        let mut events: Vec<BrokerEvent> =
+            self.expire_lapsed_approval(frames).into_iter().collect();
+        events.extend(self.dispatch(request, frames, input));
+        events
+    }
+
+    /// Act on one request from a connection that has completed its handshake.
+    fn dispatch<F, I>(
+        &mut self,
+        request: ServiceRequest,
+        frames: &mut F,
+        input: &mut I,
+    ) -> Vec<BrokerEvent>
+    where
+        F: FrameSource,
+        I: InputSink,
+    {
         match request {
             // A second Hello after the handshake is a no-op, not a restart.
             ServiceRequest::Hello { .. } => Vec::new(),
@@ -605,65 +868,10 @@ impl BrokerSession {
                 requested,
                 params,
             } => {
-                // Either "issue me a capability" or "here is the one you
-                // issued". Anything else is a service naming a capability it
-                // was not given.
-                if token_id != NO_GRANT && !self.authorised(token_id) {
-                    return vec![BrokerEvent::CaptureError {
-                        code: code::UNAUTHORISED,
-                        message: "unknown session grant".into(),
-                    }];
-                }
-                // The approval is checked on every OpenCapture, including one
-                // that presents an already-issued capability: a re-open is a
-                // fresh claim about what the peer may do, and a capability
-                // whose approval has since expired must not keep working.
-                let approved = match self.verify_approval(&approval) {
-                    Ok(approved) => approved,
-                    Err(message) => {
-                        return vec![BrokerEvent::CaptureError {
-                            code: code::UNAUTHORISED,
-                            message,
-                        }];
-                    }
+                let grant = match self.authorise_open(token_id, &approval, requested, params) {
+                    Ok(grant) => grant,
+                    Err(refusal) => return self.refuse_open(refusal, frames),
                 };
-                // One connection serves one approved session. A second
-                // approval naming a different session on the same connection
-                // would let a service collect capabilities across approvals.
-                if let Some(existing) = &self.session_id
-                    && existing != &approved.session_id
-                {
-                    return vec![BrokerEvent::CaptureError {
-                        code: code::UNAUTHORISED,
-                        message: "this connection is serving a different session".into(),
-                    }];
-                }
-                self.session_id = Some(approved.session_id.clone());
-
-                // Four ceilings, narrowest wins: what the operator allows on
-                // this machine, what the seat can ever expose, what the
-                // approval actually granted, and what the service asked for.
-                let ceiling =
-                    effective_grant(approved.capabilities, self.policy.ceiling, params.seat);
-                let grant = match self.grant {
-                    Some(existing) => existing,
-                    None => {
-                        let id = self.tokens.next_id();
-                        if id == NO_GRANT {
-                            return vec![BrokerEvent::CaptureError {
-                                code: code::UNAUTHORISED,
-                                message: "could not issue a session grant".into(),
-                            }];
-                        }
-                        let issued = SessionToken::grant(id, requested, ceiling);
-                        self.grant = Some(issued);
-                        issued
-                    }
-                };
-                self.requested = requested;
-                self.approved_capabilities = approved.capabilities;
-                self.seat = params.seat;
-                self.granted = requested.clamped_to(ceiling);
                 match frames.open(params) {
                     Ok(opened) => {
                         self.capturing = true;
@@ -676,6 +884,8 @@ impl BrokerSession {
                             granted: self.granted,
                         }]
                     }
+                    // A device failure, not a refusal: the approval stands, so
+                    // the capability is kept and only the capture is down.
                     Err(failure) => {
                         self.capturing = false;
                         vec![BrokerEvent::CaptureError {
@@ -784,13 +994,26 @@ impl BrokerSession {
 
     /// Drain every ready frame and rumble event from the devices while a capture
     /// is open, oldest first.
+    ///
+    /// Once the approval has expired this closes the capture instead, and
+    /// returns only the `Closed` that says so.
     pub fn pump<F, I>(&mut self, frames: &mut F, input: &mut I) -> Vec<BrokerEvent>
     where
         F: FrameSource,
         I: InputSink,
     {
+        // Checked here as well as before each request, because a capture
+        // streams without any: a service that opened one and then went quiet
+        // would otherwise keep the screen on the wire for as long as the
+        // connection stayed up.
+        if let Some(closed) = self.expire_lapsed_approval(frames) {
+            return vec![closed];
+        }
         let mut events = Vec::new();
-        if !self.capturing {
+        // An open sets `capturing` only under a grant that includes capture.
+        // Checked again here, where frames leave, so that no later path that
+        // sets it can put the screen on the wire without that capability.
+        if !self.capturing || !self.granted.contains(Capabilities::CAPTURE) {
             return events;
         }
         while let Some(frame) = frames.next_frame() {
@@ -896,7 +1119,7 @@ mod tests {
     use crate::device::EncodedFrame;
     use crate::device::fakes::{FakeFrameSource, FakeInputSink};
     use openstream_host_ipc::lifecycle::CaptureKind;
-    use openstream_host_ipc::protocol::CaptureParams;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn params(seat: Seat) -> CaptureParams {
         CaptureParams {
@@ -918,6 +1141,8 @@ mod tests {
     const TEST_DEVICE: &str = "this-machine";
     /// A fixed "now" inside every test approval's window.
     const TEST_NOW_MS: u64 = 10_000;
+    /// When every test approval built from [`approval`] expires.
+    const TEST_EXPIRES_MS: u64 = 60_000;
 
     /// A token source with a known id.
     struct FixedToken(u128);
@@ -925,6 +1150,38 @@ mod tests {
     impl TokenSource for FixedToken {
         fn next_id(&mut self) -> u128 {
             self.0
+        }
+    }
+
+    /// A token source that hands out a new id every time, so a test can tell
+    /// a re-issued capability from the one it replaced.
+    struct CountingTokens(u128);
+
+    impl TokenSource for CountingTokens {
+        fn next_id(&mut self) -> u128 {
+            self.0 += 1;
+            self.0
+        }
+    }
+
+    /// A wall clock the test moves, so expiry is tested without sleeping.
+    /// The session reads it through the `now_ms` it was built with; the test
+    /// keeps this handle and sets it.
+    struct TestClock(Arc<AtomicU64>);
+
+    impl TestClock {
+        fn at(now_ms: u64) -> Self {
+            Self(Arc::new(AtomicU64::new(now_ms)))
+        }
+
+        fn set(&self, now_ms: u64) {
+            self.0.store(now_ms, Ordering::SeqCst);
+        }
+
+        /// The `now_ms` to build a session with.
+        fn source(&self) -> Box<dyn FnMut() -> u64 + Send> {
+            let shared = Arc::clone(&self.0);
+            Box::new(move || shared.load(Ordering::SeqCst))
         }
     }
 
@@ -940,7 +1197,7 @@ mod tests {
             target_device_id: TEST_DEVICE.into(),
             capabilities,
             issued_at_ms: 0,
-            expires_at_ms: 60_000,
+            expires_at_ms: TEST_EXPIRES_MS,
             nonce: 1,
         }
     }
@@ -991,14 +1248,18 @@ mod tests {
         leases: Arc<Mutex<SessionLeases>>,
         connection: u64,
     ) -> BrokerSession {
-        let mut session = BrokerSession::with_parts(
+        handshake(BrokerSession::with_parts(
             policy,
             authority,
             leases,
             connection,
             Box::new(FixedToken(TEST_GRANT)),
             Box::new(|| TEST_NOW_MS),
-        );
+        ))
+    }
+
+    /// Complete the handshake, as every service does before anything else.
+    fn handshake(mut session: BrokerSession) -> BrokerSession {
         let mut frames = FakeFrameSource::default();
         let mut input = FakeInputSink::default();
         session.handle_request(
@@ -1066,6 +1327,55 @@ mod tests {
             session_with(permissive(), authority()),
             FakeFrameSource::default(),
             FakeInputSink::default(),
+        )
+    }
+
+    /// `handshaken`, but reading the time from `clock` and drawing its
+    /// capability ids from `tokens`.
+    fn handshaken_at(
+        clock: &TestClock,
+        tokens: Box<dyn TokenSource + Send>,
+    ) -> (BrokerSession, FakeFrameSource, FakeInputSink) {
+        let session = handshake(BrokerSession::with_parts(
+            permissive(),
+            authority(),
+            Arc::new(Mutex::new(SessionLeases::default())),
+            0,
+            tokens,
+            clock.source(),
+        ));
+        (
+            session,
+            FakeFrameSource::default(),
+            FakeInputSink::default(),
+        )
+    }
+
+    /// A one-byte frame for the fake source to hand out.
+    fn frame(sequence: u32) -> EncodedFrame {
+        EncodedFrame {
+            sequence,
+            timestamp_us: 0,
+            keyframe: sequence == 0,
+            data: vec![1],
+        }
+    }
+
+    /// Send one input payload under `token_id`, returning what the broker
+    /// answered.
+    fn inject(
+        session: &mut BrokerSession,
+        frames: &mut FakeFrameSource,
+        input: &mut FakeInputSink,
+        token_id: u128,
+    ) -> Vec<BrokerEvent> {
+        session.handle_request(
+            ServiceRequest::Input {
+                token_id,
+                payload: vec![1, 2, 3],
+            },
+            frames,
+            input,
         )
     }
 
@@ -1482,6 +1792,318 @@ mod tests {
         );
     }
 
+    /// The gap the expiry check above left: it ran only when a capture was
+    /// opened. A connection that stayed up kept streaming the screen after
+    /// its approval ran out, because nothing on the frame path looked at the
+    /// clock again.
+    ///
+    /// The boundary is the grant's own: the approval verifies up to and
+    /// including `expires_at_ms`, so the capture streams at that instant and
+    /// stops one millisecond later.
+    #[test]
+    fn a_capture_closes_when_its_approval_expires() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(FixedToken(TEST_GRANT)));
+        open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+
+        clock.set(TEST_EXPIRES_MS);
+        frames.queued.push_back(frame(0));
+        let events = session.pump(&mut frames, &mut input);
+        assert!(
+            matches!(events.as_slice(), [BrokerEvent::Frame { sequence: 0, .. }]),
+            "the approval's last valid instant still streams: {events:?}"
+        );
+
+        clock.set(TEST_EXPIRES_MS + 1);
+        frames.queued.push_back(frame(1));
+        input.rumble.push_back(crate::device::RumbleOut {
+            device_id: 0,
+            strong: 1,
+            weak: 1,
+        });
+        let events = session.pump(&mut frames, &mut input);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::Closed {
+                    reason: code::CLOSED_ON_EXPIRY
+                }]
+            ),
+            "got {events:?}"
+        );
+        assert_eq!(frames.closes, 1, "the source must be closed");
+        assert_eq!(session.granted(), Capabilities::none());
+        // Reported once, not on every tick, and nothing leaves afterwards.
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert_eq!(frames.closes, 1);
+    }
+
+    /// Input is the request that moves the operator's devices, and it has to
+    /// stop at the approval's end even if no frame poll has noticed yet.
+    #[test]
+    fn input_stops_when_the_approval_expires() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(FixedToken(TEST_GRANT)));
+        let grant = open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+        inject(&mut session, &mut frames, &mut input, grant);
+        assert_eq!(input.injected.len(), 1);
+
+        clock.set(TEST_EXPIRES_MS + 1);
+        let events = inject(&mut session, &mut frames, &mut input, grant);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::Closed {
+                    reason: code::CLOSED_ON_EXPIRY
+                }]
+            ),
+            "the request that finds the approval expired closes the capture: {events:?}"
+        );
+        assert_eq!(
+            input.injected.len(),
+            1,
+            "nothing may be injected once the approval has expired"
+        );
+        assert_eq!(frames.closes, 1);
+
+        // It stays revoked: the next one is dropped as any unknown id is.
+        assert!(inject(&mut session, &mut frames, &mut input, grant).is_empty());
+        assert_eq!(input.injected.len(), 1);
+    }
+
+    /// Re-pointing the capture is the other capability-bearing request, and
+    /// an expired approval must not move a session onto a new seat.
+    #[test]
+    fn a_seat_switch_is_refused_once_the_approval_expires() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(FixedToken(TEST_GRANT)));
+        let grant = open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::Greeter,
+        );
+
+        clock.set(TEST_EXPIRES_MS + 1);
+        let events = session.handle_request(
+            ServiceRequest::SwitchCapture {
+                token_id: grant,
+                seat: Seat::User,
+                kind: CaptureKind::Scanout,
+            },
+            &mut frames,
+            &mut input,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    BrokerEvent::Closed {
+                        reason: code::CLOSED_ON_EXPIRY
+                    },
+                    BrokerEvent::CaptureError {
+                        code: code::UNAUTHORISED,
+                        ..
+                    }
+                ]
+            ),
+            "got {events:?}"
+        );
+        assert!(frames.switched.is_empty());
+        assert_eq!(session.granted(), Capabilities::none());
+    }
+
+    /// With no capture running there is nothing to close and so nothing to
+    /// report, but the capability still lapses with its approval.
+    #[test]
+    fn a_capability_lapses_with_its_approval_when_nothing_is_capturing() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(FixedToken(TEST_GRANT)));
+        let grant = open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+        session.handle_request(ServiceRequest::CloseCapture, &mut frames, &mut input);
+        assert_eq!(frames.closes, 1);
+
+        clock.set(TEST_EXPIRES_MS + 1);
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert!(inject(&mut session, &mut frames, &mut input, grant).is_empty());
+        assert!(input.injected.is_empty(), "the capability must have lapsed");
+        assert_eq!(frames.closes, 1, "a closed source is not closed again");
+    }
+
+    /// A capability does not outlive the approval that produced it, even
+    /// when the same session is approved again. The renewal is a fresh open
+    /// that is issued a fresh capability, and its own window is enforced in
+    /// turn.
+    #[test]
+    fn a_renewed_approval_is_issued_a_new_capability() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(CountingTokens(0)));
+        let old = open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+        clock.set(TEST_EXPIRES_MS + 1);
+        assert!(matches!(
+            session.pump(&mut frames, &mut input).as_slice(),
+            [BrokerEvent::Closed {
+                reason: code::CLOSED_ON_EXPIRY
+            }]
+        ));
+
+        let renewed = SessionGrant {
+            issued_at_ms: TEST_EXPIRES_MS,
+            expires_at_ms: TEST_EXPIRES_MS + 60_000,
+            nonce: 2,
+            ..approval(Capabilities::all())
+        };
+        // The old capability presented with the renewal is refused: it ended
+        // with the approval it was issued under. Nothing was running, so
+        // there is no capture to report closed.
+        let events = session.handle_request(
+            ServiceRequest::OpenCapture {
+                token_id: old,
+                grant: relayed(&renewed),
+                requested: Capabilities::all(),
+                params: params(Seat::User),
+            },
+            &mut frames,
+            &mut input,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::UNAUTHORISED,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+
+        let events = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &renewed,
+            Capabilities::all(),
+            Seat::User,
+        );
+        let new = match events.as_slice() {
+            [BrokerEvent::CaptureStarted { token_id, .. }] => *token_id,
+            other => panic!("expected CaptureStarted, got {other:?}"),
+        };
+        assert_ne!(new, old, "a renewal is a new capability");
+        assert!(inject(&mut session, &mut frames, &mut input, old).is_empty());
+        assert!(input.injected.is_empty(), "the old capability stays dead");
+        inject(&mut session, &mut frames, &mut input, new);
+        assert_eq!(input.injected.len(), 1);
+
+        clock.set(renewed.expires_at_ms + 1);
+        assert!(matches!(
+            session.pump(&mut frames, &mut input).as_slice(),
+            [BrokerEvent::Closed {
+                reason: code::CLOSED_ON_EXPIRY
+            }]
+        ));
+    }
+
+    /// A re-open re-affirms the capability under the approval it presents,
+    /// so that approval's window is the one enforced afterwards: a later one
+    /// moves the end out, and a shorter one brings it back in. Keeping the
+    /// furthest end seen would let a capability outlive the approval it
+    /// last ran under.
+    #[test]
+    fn the_approval_a_capture_was_last_opened_under_sets_its_end() {
+        let clock = TestClock::at(TEST_NOW_MS);
+        let (mut session, mut frames, mut input) =
+            handshaken_at(&clock, Box::new(FixedToken(TEST_GRANT)));
+        let grant = open_and_take_grant(
+            &mut session,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+        let reopen = |session: &mut BrokerSession,
+                      frames: &mut FakeFrameSource,
+                      input: &mut FakeInputSink,
+                      under: &SessionGrant| {
+            session.handle_request(
+                ServiceRequest::OpenCapture {
+                    token_id: grant,
+                    grant: relayed(under),
+                    requested: Capabilities::all(),
+                    params: params(Seat::User),
+                },
+                frames,
+                input,
+            )
+        };
+
+        let later = SessionGrant {
+            expires_at_ms: TEST_EXPIRES_MS * 2,
+            nonce: 2,
+            ..approval(Capabilities::all())
+        };
+        assert!(matches!(
+            reopen(&mut session, &mut frames, &mut input, &later).as_slice(),
+            [BrokerEvent::CaptureStarted { .. }]
+        ));
+        clock.set(TEST_EXPIRES_MS + 1);
+        frames.queued.push_back(frame(0));
+        assert!(
+            matches!(
+                session.pump(&mut frames, &mut input).as_slice(),
+                [BrokerEvent::Frame { .. }]
+            ),
+            "past the first approval but inside the later one, it still streams"
+        );
+
+        let shorter = SessionGrant {
+            expires_at_ms: TEST_EXPIRES_MS + 10_000,
+            nonce: 3,
+            ..approval(Capabilities::all())
+        };
+        assert!(matches!(
+            reopen(&mut session, &mut frames, &mut input, &shorter).as_slice(),
+            [BrokerEvent::CaptureStarted { .. }]
+        ));
+        clock.set(shorter.expires_at_ms + 1);
+        assert!(matches!(
+            session.pump(&mut frames, &mut input).as_slice(),
+            [BrokerEvent::Closed {
+                reason: code::CLOSED_ON_EXPIRY
+            }]
+        ));
+    }
+
     /// An approval for a different machine is refused, so an approval for one
     /// host in a fleet is not an approval for all of them.
     #[test]
@@ -1514,6 +2136,10 @@ mod tests {
     /// One connection serves one approved session. A second approval naming a
     /// different session would let a service accumulate capabilities across
     /// approvals on a connection it already holds.
+    ///
+    /// The attempt also ends the capture the connection was running. This
+    /// used to assert that the first session's grant survived the refusal,
+    /// which is the refused re-open leaving the earlier capture up.
     #[test]
     fn a_second_session_cannot_be_opened_on_the_same_connection() {
         let (mut session, mut frames, mut input) = handshaken();
@@ -1544,14 +2170,24 @@ mod tests {
         assert!(
             matches!(
                 events.as_slice(),
-                [BrokerEvent::CaptureError {
-                    code: code::UNAUTHORISED,
-                    ..
-                }]
+                [
+                    BrokerEvent::Closed {
+                        reason: code::CLOSED_ON_REFUSAL
+                    },
+                    BrokerEvent::CaptureError {
+                        code: code::UNAUTHORISED,
+                        ..
+                    }
+                ]
             ),
             "got {events:?}"
         );
-        assert_eq!(session.granted(), Capabilities::CAPTURE);
+        // Nothing from either approval is left: not the second session's
+        // wider grant, and not the first session's capture.
+        assert_eq!(session.granted(), Capabilities::none());
+        assert_eq!(frames.closes, 1);
+        // The connection still serves only the session it was approved for.
+        assert_eq!(session.approved_session(), Some("session-1"));
     }
 
     /// The finding this whole change exists for: a service that names a grant
@@ -1663,7 +2299,11 @@ mod tests {
     }
 
     /// A broker that has not been told what the operator allows has not been
-    /// told it may hand out the keyboard.
+    /// told it may show anyone the screen, let alone hand out the keyboard.
+    ///
+    /// This used to expect `CaptureStarted` with an empty grant: the source
+    /// was opened and its frames streamed anyway, because capture was
+    /// computed into the grant and then never checked.
     #[test]
     fn a_default_policy_grants_nothing() {
         assert_eq!(BrokerPolicy::default().ceiling, Capabilities::none());
@@ -1671,26 +2311,463 @@ mod tests {
         let mut session = session_with(BrokerPolicy::default(), authority());
         let mut frames = FakeFrameSource::default();
         let mut input = FakeInputSink::default();
+        let events = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approval(Capabilities::all()),
+            Capabilities::all(),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::NOT_GRANTED,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+        assert!(frames.opened.is_empty(), "the screen must not be opened");
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert_eq!(
+            session.granted(),
+            Capabilities::none(),
+            "an unconfigured broker must grant nothing, even to a User seat"
+        );
+        // Nor was a capability issued to inject under.
         session.handle_request(
-            ServiceRequest::Hello {
-                protocol: PROTOCOL_VERSION,
+            ServiceRequest::Input {
+                token_id: TEST_GRANT,
+                payload: vec![1, 2, 3],
             },
             &mut frames,
             &mut input,
         );
-        let grant = open_and_take_grant(
+        assert!(input.injected.is_empty());
+    }
+
+    /// Capture left out at any step of the narrowing keeps the screen closed.
+    /// An operator who writes `keyboard,mouse` has not allowed it to be seen,
+    /// and neither has an approval or a request that leaves capture out.
+    #[test]
+    fn a_grant_without_capture_never_opens_the_screen() {
+        let all = Capabilities::all();
+        let input_only = Capabilities::KEYBOARD.with(Capabilities::MOUSE);
+        // Where capture is left out: the ceiling, the approval, the request.
+        let cases = [
+            ("the operator's ceiling", input_only, all, all),
+            ("the approval", all, input_only, all),
+            ("the request", all, all, input_only),
+        ];
+        for (step, ceiling, approved, requested) in cases {
+            let policy = BrokerPolicy {
+                ceiling,
+                ..BrokerPolicy::default()
+            };
+            let mut session = session_with(policy, authority());
+            let mut frames = FakeFrameSource::default();
+            let mut input = FakeInputSink::default();
+            let events = open(
+                &mut session,
+                &mut frames,
+                &mut input,
+                &approval(approved),
+                requested,
+                Seat::User,
+            );
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [BrokerEvent::CaptureError {
+                        code: code::NOT_GRANTED,
+                        ..
+                    }]
+                ),
+                "capture left out by {step} must be refused, got {events:?}"
+            );
+            assert!(
+                frames.opened.is_empty(),
+                "capture left out by {step} must not open the source"
+            );
+            assert_eq!(session.granted(), Capabilities::none(), "{step}");
+        }
+    }
+
+    /// A refusal binds nothing, so the same connection can still open a
+    /// capture once it asks for one.
+    #[test]
+    fn a_refused_open_leaves_the_connection_usable() {
+        let (mut session, mut frames, mut input) = handshaken();
+        let approved = approval(Capabilities::all());
+        let keys_only = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approved,
+            Capabilities::KEYBOARD,
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                keys_only.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::NOT_GRANTED,
+                    ..
+                }]
+            ),
+            "got {keys_only:?}"
+        );
+        assert_eq!(session.approved_session(), None);
+
+        let events = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approved,
+            Capabilities::CAPTURE.with(Capabilities::KEYBOARD),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureStarted {
+                    token_id: TEST_GRANT,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+        assert_eq!(frames.opened.len(), 1);
+    }
+
+    /// A refused re-open ends the capture it would have replaced, whichever
+    /// check refused it. This used to answer `CaptureError` and leave the
+    /// earlier capture streaming, and its capability injecting, under the
+    /// claim the broker had just refused to repeat.
+    #[test]
+    fn a_refused_reopen_closes_the_running_capture() {
+        struct Case {
+            cause: &'static str,
+            token_id: u128,
+            approval: Vec<u8>,
+            requested: Capabilities,
+            code: u16,
+        }
+        let all = Capabilities::all();
+        let valid = relayed(&approval(all));
+        let expired = SessionGrant {
+            expires_at_ms: TEST_NOW_MS - 1,
+            nonce: 3,
+            ..approval(all)
+        };
+        let elsewhere = SessionGrant {
+            target_device_id: "some-other-machine".into(),
+            ..approval(all)
+        };
+        let other_session = SessionGrant {
+            session_id: "session-2".into(),
+            nonce: 2,
+            ..approval(all)
+        };
+        let cases = [
+            Case {
+                cause: "an expired approval",
+                token_id: TEST_GRANT,
+                approval: relayed(&expired),
+                requested: all,
+                code: code::UNAUTHORISED,
+            },
+            Case {
+                cause: "a forged approval",
+                token_id: TEST_GRANT,
+                approval: approval(all).encode(b"the service's own guess"),
+                requested: all,
+                code: code::UNAUTHORISED,
+            },
+            Case {
+                cause: "an approval for another device",
+                token_id: TEST_GRANT,
+                approval: relayed(&elsewhere),
+                requested: all,
+                code: code::UNAUTHORISED,
+            },
+            Case {
+                cause: "another session's approval",
+                token_id: TEST_GRANT,
+                approval: relayed(&other_session),
+                requested: all,
+                code: code::UNAUTHORISED,
+            },
+            Case {
+                cause: "a capability the broker never issued",
+                token_id: TEST_GRANT ^ 1,
+                approval: valid.clone(),
+                requested: all,
+                code: code::UNAUTHORISED,
+            },
+            Case {
+                cause: "a grant without capture",
+                token_id: TEST_GRANT,
+                approval: valid,
+                requested: Capabilities::KEYBOARD.with(Capabilities::MOUSE),
+                code: code::NOT_GRANTED,
+            },
+        ];
+        for case in cases {
+            let cause = case.cause;
+            let (mut session, mut frames, mut input) = handshaken();
+            let grant = open_and_take_grant(&mut session, &mut frames, &mut input, all, Seat::User);
+
+            let events = session.handle_request(
+                ServiceRequest::OpenCapture {
+                    token_id: case.token_id,
+                    grant: case.approval,
+                    requested: case.requested,
+                    params: params(Seat::User),
+                },
+                &mut frames,
+                &mut input,
+            );
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        BrokerEvent::Closed {
+                            reason: code::CLOSED_ON_REFUSAL
+                        },
+                        BrokerEvent::CaptureError { code: refused, .. }
+                    ] if *refused == case.code
+                ),
+                "{cause}: got {events:?}"
+            );
+            assert_eq!(frames.closes, 1, "{cause}: the capture must be closed");
+            frames.queued.push_back(frame(0));
+            assert!(
+                session.pump(&mut frames, &mut input).is_empty(),
+                "{cause}: no frame may leave after the refusal"
+            );
+            inject(&mut session, &mut frames, &mut input, grant);
+            assert!(
+                input.injected.is_empty(),
+                "{cause}: the capability must be revoked"
+            );
+
+            // The refusal does not poison the connection or its lease: the
+            // holder may open again through the front door.
+            let events = open(
+                &mut session,
+                &mut frames,
+                &mut input,
+                &approval(all),
+                all,
+                Seat::User,
+            );
+            assert!(
+                matches!(events.as_slice(), [BrokerEvent::CaptureStarted { .. }]),
+                "{cause}: the holder must be able to open again: {events:?}"
+            );
+        }
+    }
+
+    /// A refusal ends the capture on the connection that was refused and on
+    /// no other. Here a second connection presents an approval the first one
+    /// holds: the lease refuses it, the second connection's own capture is
+    /// closed, and the holder streams and injects as before.
+    #[test]
+    fn a_refusal_on_one_connection_leaves_the_holder_running() {
+        let leases = Arc::new(Mutex::new(SessionLeases::default()));
+        let held = approval(Capabilities::all());
+
+        let mut holder = session_on(permissive(), authority(), Arc::clone(&leases), 1);
+        let mut holder_frames = FakeFrameSource::default();
+        let mut holder_input = FakeInputSink::default();
+        let holder_grant = open_and_take_grant(
+            &mut holder,
+            &mut holder_frames,
+            &mut holder_input,
+            Capabilities::all(),
+            Seat::User,
+        );
+
+        let mut other = session_on(permissive(), authority(), Arc::clone(&leases), 2);
+        let mut other_frames = FakeFrameSource::default();
+        let mut other_input = FakeInputSink::default();
+        let its_own = SessionGrant {
+            session_id: "session-2".into(),
+            nonce: 2,
+            ..approval(Capabilities::all())
+        };
+        assert!(matches!(
+            open(
+                &mut other,
+                &mut other_frames,
+                &mut other_input,
+                &its_own,
+                Capabilities::all(),
+                Seat::User,
+            )
+            .as_slice(),
+            [BrokerEvent::CaptureStarted { .. }]
+        ));
+        let events = open(
+            &mut other,
+            &mut other_frames,
+            &mut other_input,
+            &held,
+            Capabilities::all(),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    BrokerEvent::Closed {
+                        reason: code::CLOSED_ON_REFUSAL
+                    },
+                    BrokerEvent::CaptureError {
+                        code: code::UNAUTHORISED,
+                        ..
+                    }
+                ]
+            ),
+            "got {events:?}"
+        );
+        assert_eq!(other_frames.closes, 1);
+
+        assert_eq!(
+            holder_frames.closes, 0,
+            "the holder's capture is not touched"
+        );
+        holder_frames.queued.push_back(frame(0));
+        assert!(matches!(
+            holder
+                .pump(&mut holder_frames, &mut holder_input)
+                .as_slice(),
+            [BrokerEvent::Frame { .. }]
+        ));
+        inject(
+            &mut holder,
+            &mut holder_frames,
+            &mut holder_input,
+            holder_grant,
+        );
+        assert_eq!(holder_input.injected.len(), 1);
+        // And it may still present its approval again.
+        assert!(matches!(
+            open(
+                &mut holder,
+                &mut holder_frames,
+                &mut holder_input,
+                &held,
+                Capabilities::all(),
+                Seat::User,
+            )
+            .as_slice(),
+            [BrokerEvent::CaptureStarted { .. }]
+        ));
+    }
+
+    /// A teardown takes the capture and the capability, not the lease. The
+    /// holder is still connected and may open again, so another connection
+    /// presenting the same approval in the meantime is still refused.
+    #[test]
+    fn a_torn_down_holder_keeps_its_lease() {
+        let leases = Arc::new(Mutex::new(SessionLeases::default()));
+        let held = approval(Capabilities::all());
+        let mut frames = FakeFrameSource::default();
+        let mut input = FakeInputSink::default();
+
+        let mut holder = session_on(permissive(), authority(), Arc::clone(&leases), 1);
+        open_and_take_grant(
+            &mut holder,
+            &mut frames,
+            &mut input,
+            Capabilities::all(),
+            Seat::User,
+        );
+        let refused = open(
+            &mut holder,
+            &mut frames,
+            &mut input,
+            &held,
+            Capabilities::KEYBOARD,
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                refused.as_slice(),
+                [
+                    BrokerEvent::Closed {
+                        reason: code::CLOSED_ON_REFUSAL
+                    },
+                    BrokerEvent::CaptureError {
+                        code: code::NOT_GRANTED,
+                        ..
+                    }
+                ]
+            ),
+            "got {refused:?}"
+        );
+
+        let mut other = session_on(permissive(), authority(), Arc::clone(&leases), 2);
+        let events = open(
+            &mut other,
+            &mut frames,
+            &mut input,
+            &held,
+            Capabilities::all(),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::UNAUTHORISED,
+                    ..
+                }]
+            ),
+            "the approval is still the holder's: {events:?}"
+        );
+
+        let events = open(
+            &mut holder,
+            &mut frames,
+            &mut input,
+            &held,
+            Capabilities::all(),
+            Seat::User,
+        );
+        assert!(
+            matches!(events.as_slice(), [BrokerEvent::CaptureStarted { .. }]),
+            "the holder reattaches: {events:?}"
+        );
+    }
+
+    /// Frames leave only under a grant that includes capture, so a later path
+    /// that set `capturing` without checking still could not stream the
+    /// screen.
+    #[test]
+    fn pump_forwards_nothing_without_capture_in_the_grant() {
+        let (mut session, mut frames, mut input) = handshaken();
+        open_and_take_grant(
             &mut session,
             &mut frames,
             &mut input,
             Capabilities::all(),
             Seat::User,
         );
-        assert_eq!(grant, TEST_GRANT);
-        assert_eq!(
-            session.granted(),
-            Capabilities::none(),
-            "an unconfigured broker must grant nothing, even to a User seat"
-        );
+        frames.queued.push_back(EncodedFrame {
+            sequence: 0,
+            timestamp_us: 0,
+            keyframe: true,
+            data: vec![1],
+        });
+        // No request can reach this state any more, so set it directly.
+        session.granted = Capabilities::KEYBOARD;
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert_eq!(frames.queued.len(), 1, "the frame must stay queued");
     }
 
     /// The operator's ceiling is read from the root broker's environment, so a
