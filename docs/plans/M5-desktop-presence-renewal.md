@@ -58,6 +58,65 @@ Withdrawal stays where it is, on the explicit disable path. The renewal task
 only announces. Racing the command path to withdraw would buy nothing: a host
 that dies without withdrawing is exactly what the TTL is for.
 
+## Follow-up: an enabled host was never `Ready`
+
+Announcing only on `Ready` exposed a loop that had been there since the
+approval flow was wired. A desktop host's child, `openstream-ffmpeg-host`,
+needs a session's pairing and exits at once without one. Enabling hosting
+still spawned that child with no pairing, so it failed through its restart
+budget and the host never became `Ready`. With no `Ready` host, nothing was
+announced, `POST /v1/connect` refused the host as `TargetOffline`, and the
+approval prompt (which also waits for a ready host) never polled. The pairing
+that would have let the child run comes only from an approval, so no session
+could ever start.
+
+Enabling hosting now arms the host agent instead of spawning a child:
+
+- The agent accepts sessions and `HostHealth` reports `accepting_sessions`,
+  carried by host agent IPC protocol version 2. Disabling hosting withdraws
+  acceptance.
+- `StartSession` spawns the child for an approved session. When the session
+  ends, the host goes back to accepting, and the ended session's pairing is
+  dropped so nothing runs it again.
+- The shell reads an enabled agent with no child as `Ready`. While a session's
+  child exists, its own state decides, as before: `Ready` while it serves, and
+  `Starting` while it starts, restarts or is stopped. A session that exhausts
+  its restarts still fails the host.
+- An agent started with a pairing in its own environment still starts that
+  session as soon as hosting is enabled.
+
+Approval now asks the agent before the broker is told anything, under the
+lifecycle lock it then keeps until the session's child is started. A host
+that is disabled, or already running a session, is refused before the broker
+issues the requester a credential the host could never serve.
+
+A requester that never connects after an approval no longer blocks the host.
+A child started for an approved session gets a peer-arrival deadline,
+`APPROVED_SESSION_PEER_DEADLINE`. It is 180 seconds: the requester has 60 to
+collect its credential, and establishment then runs in phases of at most 15
+each. The agent reads the wait from the child's heartbeat phase. If the child
+is still waiting for its peer when the deadline passes, the agent ends the
+session as `Unclaimed`. It records no error and does not restart the child,
+and the host goes back to accepting. Waiting for a peer is otherwise still
+unbounded, because a host started long before its client is the protocol
+working. A backend that publishes no heartbeat, like the experimental native
+DRM child, is not bounded.
+
+Tests: `an_enabled_host_with_no_session_is_ready_and_advertised`,
+`a_host_stays_available_when_its_session_ends` and
+`only_an_enabled_idle_host_can_take_a_session` in the shell. Against the real
+agent binary, `enabling_accepts_sessions_without_spawning_a_child` covers both
+`Start` and the `StartWithSettings` the shell sends.
+`an_approved_session_nobody_claims_is_ended_and_hosting_continues` covers the
+deadline.
+
+Teeth:
+- With the shell's idle-enabled arm disabled, five shell tests fail, among
+  them the enable, adopt and session-end tests.
+- With `StartWithSettings` mapped back to spawning, the agent IPC test fails.
+- The unclaimed-session test fails if the deadline branch is disabled, and
+  also if an unclaimed child is restarted.
+
 ## How it is tested
 
 The scheduler takes `now` as an argument, so the tests advance a fake clock and

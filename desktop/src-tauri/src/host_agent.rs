@@ -151,13 +151,16 @@ impl HostAgentClient {
         }
     }
 
+    /// Enable hosting with the agent's current configuration. The agent
+    /// accepts sessions; it runs a host child only for a session.
     pub async fn start(&self) -> Result<Vec<HostAgentEvent>, HostAgentBridgeError> {
         self.dispatch(AgentIpcCommand::Start).await
     }
 
-    /// Start with the validated non-secret settings currently owned by the
-    /// desktop runtime. The host agent resolves executable paths, probes the
-    /// machine, and adds the protected pairing-file boundary itself.
+    /// Enable hosting with the validated non-secret settings currently owned
+    /// by the desktop runtime. The host agent resolves executable paths and
+    /// probes the machine, then accepts sessions. No host child runs until
+    /// [`Self::start_session`] supplies a session for one.
     pub async fn start_with_settings(
         &self,
         settings: &openstream_settings::AppConfig,

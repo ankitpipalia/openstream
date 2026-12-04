@@ -109,8 +109,11 @@ fn describe_host_failure(error: HostAgentBridgeError) -> (&'static str, AppError
             AppErrorCode::Unavailable,
             false,
         ),
+        // Most often after an upgrade, while the host agent from before it is
+        // still running: only restarting the agent resolves it, so the message
+        // says so rather than leaving a retry that cannot help.
         HostAgentBridgeError::ProtocolMismatch => (
-            "host agent protocol version mismatch",
+            "host agent version does not match this app; restart the host agent",
             AppErrorCode::Internal,
             false,
         ),
@@ -803,9 +806,16 @@ impl RuntimeState {
 
     /// Whether the agent has proved which host configuration its child is
     /// running. Client-only edits deliberately do not affect this digest.
+    /// Whether the agent has shown it holds exactly the current host settings.
+    ///
+    /// A ready child echoes the revision it was started with. So does an agent
+    /// that accepts sessions while it has no child: its configuration came
+    /// from the last enable, and a match means the next session starts from
+    /// these same settings.
     fn host_config_revision_is_proven(&self, health: &HostHealth) -> bool {
-        health.state == ChildState::Ready
-            && health.config_revision == host_config_revision(&self.settings)
+        let holds_configuration = health.state == ChildState::Ready
+            || (health.accepting_sessions && health.state == ChildState::Stopped);
+        holds_configuration && health.config_revision == host_config_revision(&self.settings)
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -970,6 +980,13 @@ impl RuntimeState {
     /// operator's decision: if the model says hosting is disabled and the
     /// agent reports a terminal failure, that failure is not news, and the
     /// model stays disabled.
+    ///
+    /// Whether hosting is enabled comes from `accepting_sessions`, not from
+    /// the child. A host child runs only for an approved session, so an
+    /// enabled host with nothing connected has no child at all, the same as a
+    /// host that is switched off. While a session's child exists, its state
+    /// still decides: a child starting, restarting, or being stopped is not a
+    /// host that can take another session.
     pub(crate) fn reconcile_host_health(
         &mut self,
         health: &HostHealth,
@@ -979,7 +996,26 @@ impl RuntimeState {
             self.applied_host = self.settings.clone();
         }
         let status = self.app.host_status();
+        // A host whose session child is on its way up, being restarted, or
+        // being taken down: not ready, and not off either.
+        let busy = |status: &HostStatus| match status {
+            HostStatus::Starting => Vec::new(),
+            HostStatus::Disabled => vec![AppCommand::EnableHosting],
+            HostStatus::Ready | HostStatus::Failed { .. } => vec![AppCommand::HostStarting],
+        };
         let commands: Vec<AppCommand> = match health.state {
+            // Enabled, with no session running: a host that can be offered
+            // one. Reading this childless state as "hosting is off" kept an
+            // enabled host from ever being `Ready`. Presence and the approval
+            // prompt both wait for `Ready`, so no request could reach it and no
+            // session could start.
+            ChildState::Stopped if health.accepting_sessions => match status {
+                HostStatus::Ready => Vec::new(),
+                HostStatus::Starting => vec![AppCommand::HostReady],
+                HostStatus::Disabled | HostStatus::Failed { .. } => {
+                    vec![AppCommand::EnableHosting, AppCommand::HostReady]
+                }
+            },
             ChildState::Ready => match status {
                 HostStatus::Ready => Vec::new(),
                 HostStatus::Starting => vec![AppCommand::HostReady],
@@ -990,11 +1026,11 @@ impl RuntimeState {
                     vec![AppCommand::EnableHosting, AppCommand::HostReady]
                 }
             },
-            ChildState::Starting | ChildState::Backoff => match status {
-                HostStatus::Starting => Vec::new(),
-                HostStatus::Disabled => vec![AppCommand::EnableHosting],
-                HostStatus::Ready | HostStatus::Failed { .. } => vec![AppCommand::HostStarting],
-            },
+            ChildState::Starting | ChildState::Backoff => busy(&status),
+            // A session child being stopped because its lifetime or its frame
+            // liveness ran out, while hosting stays enabled. Only an agent that
+            // no longer accepts sessions has had hosting switched off.
+            ChildState::Stopping if health.accepting_sessions => busy(&status),
             ChildState::Stopped | ChildState::Stopping => match status {
                 HostStatus::Disabled => Vec::new(),
                 _ => vec![AppCommand::DisableHosting],
@@ -1064,6 +1100,11 @@ impl RuntimeState {
             (ChildState::Stopping, _) => (
                 DiagnosticState::Pending,
                 "The host agent is stopping the current pipeline.".to_string(),
+            ),
+            (ChildState::Stopped, _) if health.accepting_sessions => (
+                DiagnosticState::Pending,
+                "Hosting is enabled; the capture pipeline starts when a connection is approved."
+                    .to_string(),
             ),
             (ChildState::Stopped | ChildState::Failed, _) => (
                 DiagnosticState::Unavailable,
@@ -1194,8 +1235,9 @@ impl RuntimeState {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_time_ms, AppCommand, AppErrorCode, AppEvent, DiagnosticState, HostAgentBridgeError,
-        HostAgentEvent, HostErrorCode, RuntimeCommand, RuntimeError, RuntimeState,
+        current_time_ms, AppCommand, AppErrorCode, AppEvent, ChildState, DiagnosticState,
+        FrameLiveness, HostAgentBridgeError, HostAgentEvent, HostErrorCode, HostHealth,
+        RuntimeCommand, RuntimeError, RuntimeState,
     };
     use crate::session::{SessionHealth, SessionProcessState};
     use openstream_app_core::{ConnectionRejectReason, DeviceSummary, HostStatus, PermissionSet};
@@ -1566,6 +1608,61 @@ mod tests {
         assert!(state.snapshot().host_restart_required);
 
         state.update_settings(original).unwrap();
+        let snapshot = state.snapshot();
+        assert!(!snapshot.host_restart_required);
+        assert!(snapshot.pending_settings.is_empty());
+    }
+
+    fn idle_enabled_agent(config_revision: &str) -> HostHealth {
+        HostHealth {
+            state: ChildState::Stopped,
+            backend: "ffmpeg-fallback".into(),
+            pid: None,
+            restart_count: 0,
+            next_restart_in_ms: None,
+            last_exit: None,
+            last_error: None,
+            config_revision: config_revision.into(),
+            frame_liveness: FrameLiveness::NotConfigured,
+            frames_seen: 0,
+            last_frame_age_ms: None,
+            accepting_sessions: true,
+        }
+    }
+
+    /// An agent that accepts sessions with no child holds the configuration
+    /// the last enable sent. A matching revision therefore applies pending
+    /// host settings, the same way a ready child's does; otherwise restarting
+    /// hosting to apply them would never clear the requirement, since an idle
+    /// host has no child to prove anything. A different revision proves
+    /// nothing.
+    #[test]
+    fn an_idle_enabled_agent_holding_the_current_settings_applies_them() {
+        let path = temp_path("idle-agent-revision");
+        let mut state = RuntimeState::from_settings_path(Some(path)).unwrap();
+        let mut updated = state.settings().clone();
+        updated.host.capture = match updated.host.capture {
+            CaptureMode::X11 => CaptureMode::Drm,
+            _ => CaptureMode::X11,
+        };
+        state.update_settings(updated).unwrap();
+        assert!(state.snapshot().host_restart_required);
+        state.dispatch(RuntimeCommand::EnableHosting).unwrap();
+
+        state
+            .reconcile_host_health(&idle_enabled_agent("an older revision"))
+            .unwrap();
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.app.host_status, HostStatus::Ready);
+        assert!(
+            snapshot.host_restart_required,
+            "a different revision is not the current settings"
+        );
+
+        let current = openstream_settings::host_config_revision(state.settings());
+        state
+            .reconcile_host_health(&idle_enabled_agent(&current))
+            .unwrap();
         let snapshot = state.snapshot();
         assert!(!snapshot.host_restart_required);
         assert!(snapshot.pending_settings.is_empty());

@@ -59,14 +59,32 @@ const FRAME_LIVENESS_STRIKES: u32 = 3;
 /// initialisation, capture negotiation, the first keyframe.
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(15);
 
+/// How long a child started for an approved session waits for its peer.
+///
+/// The signal server gives the requester 60 seconds after the approval to
+/// collect its credential, the requester polls for it twice a second, and
+/// establishment then runs in phases of at most 15 seconds each. A peer that
+/// is coming has arrived and established well inside this. One that has not
+/// is not coming. Without the deadline the host would hold the unclaimed
+/// session until the signal server ended it an hour later, and refuse every
+/// other approval meanwhile. See [`HostAgentConfig::with_peer_arrival_deadline`].
+pub const APPROVED_SESSION_PEER_DEADLINE: Duration = Duration::from_secs(180);
+
 /// How much of the heartbeat file is read.
 ///
 /// The file is one short line. Bounded because it is written by another
 /// process and this one must not be led into reading an arbitrary amount by
 /// whatever is at that path.
 const HEARTBEAT_READ_LIMIT: u64 = 64;
-/// The oldest supported host-agent IPC protocol version.
-pub const HOST_AGENT_PROTOCOL_VERSION: u32 = 1;
+/// The host-agent IPC protocol version. Both ends require an exact match.
+///
+/// Version 2 changed what enabling hosting means. `Start` and
+/// `StartWithSettings` now make the agent accept sessions instead of spawning
+/// a host child with no session to serve, and [`HostHealth`] reports
+/// `accepting_sessions`. A version-1 shell would read an enabled, idle agent as
+/// one with hosting switched off, so a mismatched pair is refused rather than
+/// left to disagree.
+pub const HOST_AGENT_PROTOCOL_VERSION: u32 = 2;
 
 /// Typed failures exposed to the application shell and diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +167,10 @@ pub enum ChildExitReason {
     Unknown,
     LifetimeExceeded,
     FrameLivenessTimeout,
+    /// Ended by the agent because the peer of an approved session never
+    /// arrived; see [`HostAgentConfig::with_peer_arrival_deadline`]. Not a
+    /// fault, and never restarted: a new child would wait for the same peer.
+    Unclaimed,
 }
 
 impl From<ChildExit> for ChildExitReason {
@@ -449,6 +471,8 @@ pub struct HostAgentConfig {
     max_child_lifetime_ms: Option<u64>,
     frame_heartbeat_file: Option<PathBuf>,
     config_revision: String,
+    /// See [`Self::with_peer_arrival_deadline`]. `None` waits for ever.
+    peer_arrival_deadline_ms: Option<u64>,
 }
 
 impl HostAgentConfig {
@@ -462,6 +486,7 @@ impl HostAgentConfig {
             max_child_lifetime_ms: None,
             frame_heartbeat_file: None,
             config_revision: "unversioned".to_string(),
+            peer_arrival_deadline_ms: None,
         };
         config.validate()?;
         Ok(config)
@@ -626,6 +651,27 @@ impl HostAgentConfig {
         Ok(self)
     }
 
+    /// End the session, without a restart, if its child is still waiting for
+    /// its peer this long after it started.
+    ///
+    /// Only for a child started for an approved session. Waiting for a peer is
+    /// otherwise unbounded on purpose, because a host is routinely started long
+    /// before its client. An approval is different: the requester is already
+    /// on its way. One that never arrives would otherwise hold the host, which
+    /// runs one session at a time, until the signal server ends the session.
+    /// The wait is read from the child's heartbeat phase, so a backend that
+    /// publishes no heartbeat is not bounded.
+    pub fn with_peer_arrival_deadline(mut self, deadline: Duration) -> Result<Self, AgentError> {
+        self.peer_arrival_deadline_ms = Some(duration_millis(deadline));
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The deadline set by [`Self::with_peer_arrival_deadline`], if any.
+    pub fn peer_arrival_deadline(&self) -> Option<Duration> {
+        self.peer_arrival_deadline_ms.map(Duration::from_millis)
+    }
+
     /// Add a runtime environment value. This is intentionally separate from
     /// from_settings so secret providers can inject a value without making
     /// it persistable or placing it in argv. Values never appear in Debug.
@@ -690,6 +736,9 @@ impl HostAgentConfig {
             || self
                 .max_child_lifetime_ms
                 .is_some_and(|value| !(1..=86_400_000).contains(&value))
+            || self
+                .peer_arrival_deadline_ms
+                .is_some_and(|value| !(1..=3_600_000).contains(&value))
             || self.config_revision.is_empty()
             || self.config_revision.len() > 128
         {
@@ -1098,11 +1147,19 @@ pub enum HostAgentEvent {
 /// equivalence over IEEE-754 would be wrong rather than merely unnecessary.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AgentIpcCommand {
+    /// Enable hosting with the agent's current configuration. See
+    /// [`HostAgent::enable_hosting`]: this accepts sessions, and spawns a
+    /// child only if the configuration already names a session.
     Start,
-    /// Start using a validated, secret-free product configuration supplied by
-    /// the desktop shell. Pairing/private identity material is never part of
-    /// this message; the agent still obtains it only through its protected
-    /// file/provider boundary.
+    /// Enable hosting with a validated, secret-free product configuration
+    /// supplied by the desktop shell. Pairing/private identity material is
+    /// never part of this message; the agent still obtains it only through its
+    /// protected file/provider boundary.
+    ///
+    /// Like [`Self::Start`], this accepts sessions rather than spawning a host
+    /// child: a child runs only for a session, which [`Self::StartSession`]
+    /// supplies. The configuration replaces the current one only while no
+    /// child exists, so it never disturbs a session in progress.
     ///
     /// Boxed so one large variant does not set the size of every command in
     /// this enum -- `Health` and `Tick` are the ones sent constantly. `Box`
@@ -1154,7 +1211,10 @@ pub enum FrameLiveness {
     ///
     /// This is a healthy state and may persist indefinitely. A host is
     /// routinely started long before its client, and the establishment
-    /// protocol has no deadline of its own, so neither can this.
+    /// protocol has no deadline of its own, so neither can this. A child
+    /// started for an approved session is bounded separately, by
+    /// [`HostAgentConfig::with_peer_arrival_deadline`], which ends the session
+    /// rather than judging the child faulty.
     Waiting,
     /// A peer is present and the session is being established.
     Negotiating,
@@ -1250,6 +1310,14 @@ pub struct HostHealth {
     pub frame_liveness: FrameLiveness,
     pub frames_seen: u64,
     pub last_frame_age_ms: Option<u64>,
+    /// Whether hosting is enabled, meaning the agent accepts sessions.
+    ///
+    /// This is the only thing that separates an enabled host with no session
+    /// running from one with hosting switched off. Both report
+    /// [`ChildState::Stopped`] with no child, because a host child runs only
+    /// for an approved session. Reads as `false` when absent.
+    #[serde(default)]
+    pub accepting_sessions: bool,
 }
 
 /// Host child supervisor. F is public only to make deterministic factories
@@ -1285,6 +1353,12 @@ pub struct HostAgent<F: ChildFactory = TokioChildFactory> {
     streaming_since: Option<Instant>,
     /// Consecutive non-live heartbeat observations. Reset by any live one.
     liveness_strikes: u32,
+    /// Whether hosting is enabled. See [`HostHealth::accepting_sessions`].
+    ///
+    /// Kept apart from `state` because it outlives every child. It is set by
+    /// [`Self::enable_hosting`], survives a session ending and a configuration
+    /// being replaced, and is cleared only by [`Self::stop`].
+    accepting_sessions: bool,
 }
 
 impl<F: ChildFactory> fmt::Debug for HostAgent<F> {
@@ -1293,6 +1367,7 @@ impl<F: ChildFactory> fmt::Debug for HostAgent<F> {
             .debug_struct("HostAgent")
             .field("config", &self.config)
             .field("state", &self.state)
+            .field("accepting_sessions", &self.accepting_sessions)
             .field("has_child", &self.child.is_some())
             .field("restart_count", &self.restart_count)
             .field("last_exit", &self.last_exit)
@@ -1328,6 +1403,7 @@ impl<F: ChildFactory> HostAgent<F> {
             frames_advanced_at: None,
             streaming_since: None,
             liveness_strikes: 0,
+            accepting_sessions: false,
         })
     }
 
@@ -1354,6 +1430,64 @@ impl<F: ChildFactory> HostAgent<F> {
         self.last_error = None;
         self.stop_requested = false;
         self.spawn(now)
+    }
+
+    /// Enable hosting: accept sessions, and start the one this configuration
+    /// already names, if it names one.
+    ///
+    /// A desktop host has nothing to run until a session exists. Its child
+    /// needs the pairing an approval produces and exits at once without one,
+    /// so enabling hosting must not spawn it. If it did, the child would fail
+    /// through its restart budget and never become ready. Presence and approval
+    /// prompts both wait for a ready host, so it would never be offered the
+    /// session that would let it run. The session's child is started by
+    /// [`AgentIpcCommand::StartSession`] instead.
+    ///
+    /// A configuration that already carries a pairing (one supplied in the
+    /// agent's own environment) is a session waiting to run, and it starts
+    /// here as it always has. A session that has ended is never one of these:
+    /// its pairing is dropped when it ends (see `forget_finished_session`). A
+    /// child that is already running is left alone. Enabling again after a
+    /// terminal failure is the operator asking again, so it clears that failure
+    /// first.
+    pub fn enable_hosting(&mut self, now: Instant) -> Result<Vec<HostAgentEvent>, AgentError> {
+        self.accepting_sessions = true;
+        if self.state == ChildState::Failed && self.child.is_none() {
+            self.state = ChildState::Stopped;
+            self.restart_count = 0;
+            self.next_restart_at = None;
+            self.last_error = None;
+        }
+        if self.config.child.pairing_file.is_some() {
+            return self.start(now);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Enable hosting with a freshly validated configuration.
+    ///
+    /// The configuration replaces the current one only while no child exists
+    /// and no restart is pending. A session that is starting, running,
+    /// stopping, or waiting out a restart keeps the configuration it began
+    /// with, and the next session takes new settings from its own request.
+    pub fn enable_hosting_with(
+        &mut self,
+        config: HostAgentConfig,
+        now: Instant,
+    ) -> Result<Vec<HostAgentEvent>, AgentError> {
+        if matches!(self.state, ChildState::Stopped | ChildState::Failed) {
+            self.replace_config(config)?;
+        }
+        self.enable_hosting(now)
+    }
+
+    /// Drop the pairing of a session that nothing will run again.
+    ///
+    /// A pairing names one session, and an ended session is not run twice.
+    /// Kept, it would be started again by the next enable, as a child holding
+    /// a credential its session has already used.
+    fn forget_finished_session(&mut self) {
+        self.config.child.pairing_file = None;
     }
 
     /// Replace the child configuration while no child is running. This is the
@@ -1385,17 +1519,28 @@ impl<F: ChildFactory> HostAgent<F> {
     }
 
     pub fn stop(&mut self, now: Instant) -> Result<Vec<HostAgentEvent>, AgentError> {
+        // Stopping is also the operator withdrawing the machine. An idle agent
+        // that was accepting sessions stops accepting them, which is all that
+        // disabling hosting means when no session is running.
+        let was_accepting = std::mem::replace(&mut self.accepting_sessions, false);
         if self.state == ChildState::Stopped
             && self.child.is_none()
             && self.next_restart_at.is_none()
         {
-            return Ok(Vec::new());
+            return Ok(if was_accepting {
+                vec![HostAgentEvent::Stopped]
+            } else {
+                Vec::new()
+            });
         }
         self.stop_requested = true;
         self.next_restart_at = None;
         if self.child.is_none() {
+            // A session waiting out a restart, or one that already failed for
+            // good: either way it is over now.
             self.started_at = None;
             self.state = ChildState::Stopped;
+            self.forget_finished_session();
             return Ok(vec![HostAgentEvent::Stopped]);
         }
         if self.state != ChildState::Stopping {
@@ -1440,6 +1585,7 @@ impl<F: ChildFactory> HostAgent<F> {
             // waiting for its client indistinguishable from a dead capture,
             // and got it killed at the end of the startup grace for doing
             // exactly what the establishment protocol allows.
+            let mut unclaimed = false;
             let healthy = if let Some(observation) = self.heartbeat_observation() {
                 // Record advancement first: the verdict below asks when the
                 // counter last moved, not what it currently reads.
@@ -1454,6 +1600,7 @@ impl<F: ChildFactory> HostAgent<F> {
                 } else {
                     self.streaming_since = None;
                 }
+                unclaimed = self.peer_never_arrived(observation, now);
                 self.judge_liveness(observation, now).is_healthy()
             } else {
                 true
@@ -1489,9 +1636,36 @@ impl<F: ChildFactory> HostAgent<F> {
                 // observations say otherwise. See [`FRAME_LIVENESS_STRIKES`].
                 self.last_error = Some(HostErrorCode::FrameLivenessTimeout);
                 self.begin_stopping(now, Some(ChildExitReason::FrameLivenessTimeout))?;
+            } else if self.state == ChildState::Ready && unclaimed {
+                // The approved session's peer never came. Ending it is not a
+                // failure, so no error is recorded and it is not restarted;
+                // the host goes back to accepting the next session.
+                self.begin_stopping(now, Some(ChildExitReason::Unclaimed))?;
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Whether an approved session's child is still waiting for its peer
+    /// past the deadline. See [`HostAgentConfig::with_peer_arrival_deadline`].
+    ///
+    /// Only a child that is reporting counts. One whose heartbeat has gone
+    /// stale is a liveness fault and is judged as one, so the deadline never
+    /// turns a wedged child into an unclaimed session that is quietly dropped.
+    fn peer_never_arrived(&self, observation: HeartbeatObservation, now: Instant) -> bool {
+        let Some(deadline_ms) = self.config.peer_arrival_deadline_ms else {
+            return false;
+        };
+        let timeout_ms = u64::try_from(FRAME_HEARTBEAT_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        let reporting = observation.age.is_some_and(|age| age <= timeout_ms);
+        let before_peer = matches!(
+            observation.phase,
+            HostPhase::Starting | HostPhase::WaitingForPeer
+        );
+        let overdue = self.started_at.is_some_and(|started| {
+            now.saturating_duration_since(started) >= Duration::from_millis(deadline_ms)
+        });
+        reporting && before_peer && overdue
     }
 
     fn spawn(&mut self, now: Instant) -> Result<Vec<HostAgentEvent>, AgentError> {
@@ -1545,6 +1719,7 @@ impl<F: ChildFactory> HostAgent<F> {
         if self.stop_requested || !reason.should_restart() {
             self.next_restart_at = None;
             self.state = ChildState::Stopped;
+            self.forget_finished_session();
             events.push(HostAgentEvent::Stopped);
             return Ok(events);
         }
@@ -1614,9 +1789,12 @@ impl<F: ChildFactory> HostAgent<F> {
             if let Some(reason) = pending {
                 self.last_exit = Some(reason);
                 let mut events = vec![HostAgentEvent::ChildExited { reason }];
-                if self.stop_requested {
+                // The same rule as `handle_exit`: a stop asked for, or an
+                // ending that is not a fault, is the end of the session.
+                if self.stop_requested || !reason.should_restart() {
                     self.next_restart_at = None;
                     self.state = ChildState::Stopped;
+                    self.forget_finished_session();
                     events.push(HostAgentEvent::Stopped);
                     return Ok(events);
                 }
@@ -1632,6 +1810,7 @@ impl<F: ChildFactory> HostAgent<F> {
                 return Ok(events);
             }
             self.state = ChildState::Stopped;
+            self.forget_finished_session();
             return Ok(vec![HostAgentEvent::Stopped]);
         }
         if !self.force_kill_sent && self.stop_deadline.is_some_and(|deadline| now >= deadline) {
@@ -1658,6 +1837,7 @@ impl<F: ChildFactory> HostAgent<F> {
         if self.restart_count >= self.config.policy.max_restarts {
             self.state = ChildState::Failed;
             self.next_restart_at = None;
+            self.forget_finished_session();
             self.last_error = Some(HostErrorCode::RestartLimit);
             events.push(HostAgentEvent::Failed {
                 code: HostErrorCode::RestartLimit,
@@ -1706,6 +1886,7 @@ impl<F: ChildFactory> HostAgent<F> {
             frame_liveness,
             frames_seen: self.frames_seen.max(heartbeat_frames),
             last_frame_age_ms,
+            accepting_sessions: self.accepting_sessions,
         }
     }
 
@@ -3000,6 +3181,371 @@ mod tests {
             code: HostErrorCode::RestartLimit
         }));
         assert_eq!(agent.health(now).state, ChildState::Failed);
+    }
+
+    /// Enabling hosting with no session to serve runs nothing.
+    ///
+    /// The host child needs a session's pairing and exits at once without one.
+    /// Spawning it here would spend the restart budget on a child that cannot
+    /// run, and the agent would end `Failed` before any session could reach
+    /// it. What enabling records instead is that sessions are accepted, and
+    /// health reports that, because an enabled host with no session and a host
+    /// that is switched off both have no child.
+    #[test]
+    fn enabling_hosting_without_a_session_spawns_nothing() {
+        let factory = FakeFactory::default();
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config(), factory.clone()).expect("agent");
+        assert!(!agent.health(now).accepting_sessions);
+
+        assert!(agent.enable_hosting(now).expect("enable").is_empty());
+
+        let health = agent.health(now);
+        assert_eq!(health.state, ChildState::Stopped);
+        assert!(health.accepting_sessions);
+        assert!(factory.spawned.lock().expect("spawn lock").is_empty());
+        // An idle enabled host has nothing to judge and nothing to restart,
+        // however long it waits for a session.
+        assert!(
+            agent
+                .tick(now + Duration::from_secs(3600))
+                .expect("tick")
+                .is_empty()
+        );
+        assert_eq!(agent.health(now).state, ChildState::Stopped);
+        assert!(agent.health(now).accepting_sessions);
+    }
+
+    /// Disabling hosting is what clears acceptance, including when no child
+    /// is running and there is otherwise nothing to stop.
+    #[test]
+    fn stopping_withdraws_acceptance_even_with_no_child() {
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config(), FakeFactory::default()).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+
+        assert_eq!(
+            agent.stop(now).expect("stop"),
+            vec![HostAgentEvent::Stopped]
+        );
+        assert!(!agent.health(now).accepting_sessions);
+        assert!(
+            agent.stop(now).expect("second stop").is_empty(),
+            "a host that is already off has nothing left to stop"
+        );
+    }
+
+    /// A session ending is not hosting ending. The session's child exits, the
+    /// agent goes back to having no child, and it still accepts the next
+    /// session, including across the configuration the session replaced.
+    #[test]
+    fn a_session_ending_leaves_hosting_enabled() {
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild {
+                exit: Some(ChildExit::success()),
+                ..FakeChild::running(9)
+            }));
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config(), factory.clone()).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+
+        // What a session's own request does: replace the configuration, then
+        // start the child for it.
+        agent.replace_config(config()).expect("no child yet");
+        assert_eq!(
+            agent.start(now).expect("start the session"),
+            vec![HostAgentEvent::Started { pid: Some(9) }]
+        );
+        let events = agent
+            .tick(now + Duration::from_millis(1))
+            .expect("the session ends");
+        assert!(events.contains(&HostAgentEvent::Stopped));
+
+        let health = agent.health(now);
+        assert_eq!(health.state, ChildState::Stopped);
+        assert!(health.accepting_sessions);
+        assert_eq!(
+            factory.spawned.lock().expect("spawn lock").len(),
+            1,
+            "a session that ended cleanly is not restarted"
+        );
+    }
+
+    /// Enabling hosting again after a failure is the operator asking again. It
+    /// clears the failure, so the host can be offered a session, and it still
+    /// runs nothing until one arrives.
+    #[test]
+    fn enabling_again_after_a_failure_clears_it() {
+        let factory = FakeFactory::default();
+        {
+            let mut outcomes = factory.outcomes.lock().expect("outcome lock");
+            for pid in 1..=3 {
+                outcomes.push_back(FakeSpawnOutcome::Child(FakeChild {
+                    pid,
+                    exit: Some(ChildExit::code(1)),
+                    ..FakeChild::running(pid)
+                }));
+            }
+        }
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config(), factory.clone()).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+        agent.start(now).expect("a session starts");
+        for at in [0, 20, 20, 60, 60] {
+            agent
+                .tick(now + Duration::from_millis(at))
+                .expect("the session fails");
+        }
+        assert_eq!(agent.health(now).state, ChildState::Failed);
+        assert!(
+            agent.health(now).accepting_sessions,
+            "a failed session does not switch hosting off"
+        );
+
+        assert!(agent.enable_hosting(now).expect("enable again").is_empty());
+
+        let health = agent.health(now);
+        assert_eq!(health.state, ChildState::Stopped);
+        assert_eq!(health.last_error, None);
+        assert_eq!(health.restart_count, 0);
+        assert!(health.accepting_sessions);
+        assert_eq!(factory.spawned.lock().expect("spawn lock").len(), 3);
+    }
+
+    /// A configuration that already names a session -- a pairing supplied in
+    /// the agent's own environment -- is a session waiting to run, and
+    /// enabling hosting starts it as it always did.
+    #[cfg(unix)]
+    #[test]
+    fn enabling_hosting_starts_a_session_the_configuration_already_names() {
+        let path = private_pairing_file("enable-session");
+
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild::running(11)));
+        let config = config().with_pairing_file(&path).expect("private pairing");
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config, factory.clone()).expect("agent");
+
+        assert_eq!(
+            agent.enable_hosting(now).expect("enable"),
+            vec![HostAgentEvent::Started { pid: Some(11) }]
+        );
+        assert_eq!(agent.health(now).state, ChildState::Starting);
+        assert!(agent.health(now).accepting_sessions);
+        assert_eq!(factory.spawned.lock().expect("spawn lock").len(), 1);
+        fs::remove_file(path).expect("remove pairing fixture");
+    }
+
+    /// A session that has ended is not run again. Its pairing names one
+    /// session and its credential has been used; enabling hosting afterwards
+    /// accepts the next session instead of restarting a child for the old one.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_session_is_not_run_again() {
+        let path = private_pairing_file("finished-session");
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild {
+                exit: Some(ChildExit::success()),
+                ..FakeChild::running(13)
+            }));
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config(), factory.clone()).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+        agent
+            .replace_config(config().with_pairing_file(&path).expect("private pairing"))
+            .expect("no child yet");
+        agent.start(now).expect("the session starts");
+        agent
+            .tick(now + Duration::from_millis(1))
+            .expect("the session ends");
+        assert_eq!(agent.health(now).state, ChildState::Stopped);
+
+        assert!(
+            agent.enable_hosting(now).expect("enable again").is_empty(),
+            "an ended session must not be started again"
+        );
+        assert_eq!(factory.spawned.lock().expect("spawn lock").len(), 1);
+        assert!(agent.health(now).accepting_sessions);
+        fs::remove_file(path).expect("remove pairing fixture");
+    }
+
+    /// New settings never disturb a session in progress. While a child exists
+    /// the configuration it began with stays; once the session has ended, the
+    /// next enable applies the new one.
+    #[test]
+    fn enabling_with_new_settings_leaves_a_running_session_alone() {
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild {
+                exit: Some(ChildExit::success()),
+                ..FakeChild::running(17)
+            }));
+        let revision = |name: &str| config().with_config_revision(name).expect("revision");
+        let now = instant();
+        let mut agent = HostAgent::with_factory(revision("enabled"), factory).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+        agent
+            .replace_config(revision("session"))
+            .expect("no child yet");
+        agent.start(now).expect("the session starts");
+
+        assert!(
+            agent
+                .enable_hosting_with(revision("newer"), now)
+                .expect("enabling again is not an error")
+                .is_empty()
+        );
+        assert_eq!(agent.health(now).state, ChildState::Starting);
+        assert_eq!(agent.health(now).config_revision, "session");
+
+        agent
+            .tick(now + Duration::from_millis(1))
+            .expect("the session ends");
+        agent
+            .enable_hosting_with(revision("newer"), now)
+            .expect("enable with the new settings");
+        let health = agent.health(now);
+        assert_eq!(health.config_revision, "newer");
+        assert_eq!(health.state, ChildState::Stopped);
+        assert!(health.accepting_sessions);
+    }
+
+    /// An approved session whose peer never arrives is ended once its
+    /// deadline passes. That is not a failure: nothing is recorded as an
+    /// error, the child is not restarted for a peer that is not coming, and
+    /// the host goes back to accepting the next session.
+    #[test]
+    fn an_approved_session_nobody_claims_is_ended_and_hosting_continues() {
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild::exits_after_graceful(23)));
+        let (config, path, directory) = heartbeat_config();
+        let config = config
+            .with_peer_arrival_deadline(Duration::from_millis(100))
+            .expect("deadline");
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config, factory.clone()).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+        agent
+            .start(now)
+            .expect("the approved session's child starts");
+
+        publish_phase(&path, HostPhase::WaitingForPeer, 0);
+        assert_eq!(
+            agent
+                .tick(now + Duration::from_millis(20))
+                .expect("becomes ready"),
+            vec![HostAgentEvent::Ready]
+        );
+        publish_phase(&path, HostPhase::WaitingForPeer, 0);
+        agent
+            .tick(now + Duration::from_millis(60))
+            .expect("inside the deadline");
+        assert_eq!(
+            agent.health(now).state,
+            ChildState::Ready,
+            "waiting inside the deadline is still the protocol working"
+        );
+
+        publish_phase(&path, HostPhase::WaitingForPeer, 0);
+        agent
+            .tick(now + Duration::from_millis(120))
+            .expect("past the deadline");
+        assert_eq!(agent.health(now).state, ChildState::Stopping);
+        let events = agent
+            .tick(now + Duration::from_millis(121))
+            .expect("the child is reaped");
+
+        assert!(events.contains(&HostAgentEvent::ChildExited {
+            reason: ChildExitReason::Unclaimed
+        }));
+        assert!(events.contains(&HostAgentEvent::Stopped));
+        let health = agent.health(now);
+        assert_eq!(health.state, ChildState::Stopped);
+        assert!(health.accepting_sessions);
+        assert_eq!(health.last_error, None);
+        assert_eq!(health.last_exit, Some(ChildExitReason::Unclaimed));
+        assert_eq!(
+            factory.spawned.lock().expect("spawn lock").len(),
+            1,
+            "a session nobody claimed is not restarted"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The deadline is for a peer that never arrives, not for a session in
+    /// progress. Once the child reports its peer, the session runs for as
+    /// long as it runs.
+    #[test]
+    fn a_peer_that_arrives_in_time_is_not_cut_off() {
+        let factory = FakeFactory::default();
+        factory
+            .outcomes
+            .lock()
+            .expect("outcome lock")
+            .push_back(FakeSpawnOutcome::Child(FakeChild::running(29)));
+        let (config, path, directory) = heartbeat_config();
+        let config = config
+            .with_peer_arrival_deadline(Duration::from_millis(100))
+            .expect("deadline");
+        let now = instant();
+        let mut agent = HostAgent::with_factory(config, factory).expect("agent");
+        agent.enable_hosting(now).expect("enable");
+        agent.start(now).expect("start");
+        publish_phase(&path, HostPhase::WaitingForPeer, 0);
+        agent
+            .tick(now + Duration::from_millis(20))
+            .expect("becomes ready");
+
+        for at in [60, 120, 500] {
+            publish_phase(&path, HostPhase::Negotiating, 0);
+            agent
+                .tick(now + Duration::from_millis(at))
+                .expect("a session in progress");
+            assert_eq!(
+                agent.health(now).state,
+                ChildState::Ready,
+                "a session whose peer arrived is not ended at {at}ms"
+            );
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A deadline of nothing, or of more than an hour, is not one this agent
+    /// will apply.
+    #[test]
+    fn a_peer_arrival_deadline_must_be_bounded() {
+        assert!(config().with_peer_arrival_deadline(Duration::ZERO).is_err());
+        assert!(
+            config()
+                .with_peer_arrival_deadline(Duration::from_secs(3_601))
+                .is_err()
+        );
+        assert_eq!(
+            config()
+                .with_peer_arrival_deadline(super::APPROVED_SESSION_PEER_DEADLINE)
+                .expect("the approved-session deadline is valid")
+                .peer_arrival_deadline(),
+            Some(super::APPROVED_SESSION_PEER_DEADLINE)
+        );
     }
 
     #[test]
