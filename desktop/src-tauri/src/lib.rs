@@ -496,6 +496,11 @@ async fn approve_connect_request(
     request_id: String,
     granted: Option<openstream_app_core::PermissionSet>,
 ) -> Result<(), RuntimeError> {
+    // Taken before the broker hears anything, and held until the session's
+    // child has been started; see `host_can_take_a_session`.
+    let _lifecycle = host_lock.0.lock().await;
+    let agent = HostAgentClient::new().map_err(|_| RuntimeError::StateUnavailable)?;
+    host_can_take_a_session(&agent).await?;
     let credential = {
         let mut client = control_plane.lock().await;
         // The host chooses the granted set in the approval prompt -- a subset
@@ -536,21 +541,47 @@ async fn approve_connect_request(
     // the lifecycle lock. Both halves matter: a single fixed filename let a
     // second approval overwrite the first, and releasing the lock between the
     // write and the start let the agent open whichever file won that race.
-    let _lifecycle = host_lock.0.lock().await;
     let path = {
         let supervisor = session.lock().await;
         supervisor.host_credential_path_for(&pairing.session_id)
     };
     session::write_private_json(&path, &pairing).map_err(session_error_to_runtime)?;
-    let started = HostAgentClient::new()
-        .map_err(|_| RuntimeError::StateUnavailable)?
-        .start_session(&path, &settings)
-        .await;
+    let started = agent.start_session(&path, &settings).await;
     if started.is_err() {
         // A capability on disk that nothing is going to read is a capability
         // nobody is watching.
         let _ = std::fs::remove_file(&path);
         return Err(RuntimeError::StateUnavailable);
+    }
+    Ok(())
+}
+
+/// Whether this host can run a new session, asked before it is approved.
+///
+/// Approving at the broker cannot be taken back: it hands the requester its
+/// credential whether or not the host side ever starts. So the host is asked
+/// first, under the lifecycle lock that the approval then holds until the
+/// session's child is started, which also keeps a disable from landing in
+/// between. Hosting must be enabled, and no session may be running: the agent
+/// runs one at a time, and would refuse a second only after the requester had
+/// been told yes. A session waiting out a restart counts as running, so an
+/// approval cannot silently replace it.
+async fn host_can_take_a_session(agent: &HostAgentClient) -> Result<(), RuntimeError> {
+    let health = agent
+        .health()
+        .await
+        .map_err(|_| RuntimeError::StateUnavailable)?;
+    if !health.accepting_sessions {
+        return Err(RuntimeError::CommandRejected {
+            code: openstream_app_core::AppErrorCode::InvalidState,
+            retryable: false,
+        });
+    }
+    if health.state != openstream_host_agent::ChildState::Stopped {
+        return Err(RuntimeError::CommandRejected {
+            code: openstream_app_core::AppErrorCode::Unavailable,
+            retryable: true,
+        });
     }
     Ok(())
 }
@@ -1490,7 +1521,7 @@ mod tests {
         control_plane_for_startup, dispatch_host_lifecycle_with, HostAgentClient,
         HostLifecycleLock, RuntimeError, RuntimeState,
     };
-    use openstream_app_core::HostStatus;
+    use openstream_app_core::{AppErrorCode, DiagnosticState, HostStatus};
     use openstream_host_agent::{
         AgentIpcCommand, AgentIpcRequest, AgentIpcResponse, ChildState, HostAgentEvent, HostHealth,
         HOST_AGENT_PROTOCOL_VERSION,
@@ -1606,12 +1637,24 @@ mod tests {
     }
 
     impl RecordingAgent {
-        /// `state_after` decides the `ChildState` reported to a `Health`
-        /// call, given the lifecycle commands seen so far. `start_delay`
-        /// is applied while serving a `Start`, which is what lets a test
-        /// detect an unserialised `Stop` overtaking it.
+        /// An agent that never reports accepting sessions; see
+        /// [`Self::spawn_with_acceptance`].
         async fn spawn(
             state_after: fn(&[AgentIpcCommand]) -> ChildState,
+            start_delay: Duration,
+        ) -> Self {
+            Self::spawn_with_acceptance(state_after, |_| false, start_delay).await
+        }
+
+        /// `state_after` decides the `ChildState` reported to a `Health`
+        /// call, given the lifecycle commands seen so far, and
+        /// `accepting_after` decides whether that health says the agent
+        /// accepts sessions. `start_delay` is applied while serving a
+        /// `Start`, which is what lets a test detect an unserialised `Stop`
+        /// overtaking it.
+        async fn spawn_with_acceptance(
+            state_after: fn(&[AgentIpcCommand]) -> ChildState,
+            accepting_after: fn(&[AgentIpcCommand]) -> bool,
             start_delay: Duration,
         ) -> Self {
             let endpoint = Endpoint::new(short_socket_path()).expect("valid test endpoint path");
@@ -1647,6 +1690,7 @@ mod tests {
                                             openstream_host_agent::FrameLiveness::NotConfigured,
                                         frames_seen: 0,
                                         last_frame_age_ms: None,
+                                        accepting_sessions: accepting_after(&history),
                                     },
                                 }
                             }
@@ -1893,5 +1937,292 @@ mod tests {
             .apply_host_start_outcome(Ok(events))
             .expect("a ready event is not an error");
         assert_eq!(result.snapshot.app.host_status, HostStatus::Ready);
+    }
+
+    /// The agent the hosting tests below talk to: it reports no child, and it
+    /// accepts sessions from an enable until a disable.
+    async fn idle_hosting_agent() -> RecordingAgent {
+        RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopped,
+            |history| history.last() == Some(&AgentIpcCommand::Start),
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Enabling hosting is complete once the agent accepts sessions, before
+    /// any session exists.
+    ///
+    /// A host child runs only for an approved session, so an enabled host
+    /// with nothing connected has no child and reports `Stopped`. The shell
+    /// used to read that as hosting switched off. Presence and the approval
+    /// prompt both wait for `Ready`, so the host was never advertised, no
+    /// request could reach it, and no session could ever start.
+    #[tokio::test]
+    async fn an_enabled_host_with_no_session_is_ready_and_advertised() {
+        let agent = idle_hosting_agent().await;
+        let state = Mutex::new(RuntimeState::for_test());
+        let lock = HostLifecycleLock::default();
+
+        let result = dispatch_host_lifecycle_with(&state, &lock, true, || Ok(agent.client()))
+            .await
+            .expect("enabling hosting is not an error");
+
+        assert_eq!(result.snapshot.app.host_status, HostStatus::Ready);
+        assert!(crate::presence::advertises_presence(
+            &result.snapshot.app.host_status
+        ));
+        assert_eq!(
+            result.snapshot.app.diagnostics.capture_backend.state,
+            DiagnosticState::Pending,
+            "an enabled host waiting for a session is not a broken one"
+        );
+    }
+
+    /// Disabling an enabled, idle host turns it off and stops advertising it.
+    #[tokio::test]
+    async fn disabling_an_idle_enabled_host_stops_advertising_it() {
+        let agent = idle_hosting_agent().await;
+        let state = Mutex::new(RuntimeState::for_test());
+        let lock = HostLifecycleLock::default();
+        dispatch_host_lifecycle_with(&state, &lock, true, || Ok(agent.client()))
+            .await
+            .expect("enabling hosting is not an error");
+
+        let result = dispatch_host_lifecycle_with(&state, &lock, false, || Ok(agent.client()))
+            .await
+            .expect("disabling hosting is not an error");
+
+        assert_eq!(result.snapshot.app.host_status, HostStatus::Disabled);
+        assert!(!crate::presence::advertises_presence(
+            &result.snapshot.app.host_status
+        ));
+    }
+
+    /// A session ending is not hosting ending. The agent goes back to having
+    /// no child while it still accepts sessions, and the host must stay
+    /// `Ready` -- advertised, and able to take the next request -- rather than
+    /// switch itself off after its first session.
+    #[tokio::test]
+    async fn a_host_stays_available_when_its_session_ends() {
+        let serving =
+            RecordingAgent::spawn_with_acceptance(|_| ChildState::Ready, |_| true, Duration::ZERO)
+                .await;
+        let mut state = RuntimeState::for_test();
+        let health = serving
+            .client()
+            .health()
+            .await
+            .expect("health call succeeds");
+        state
+            .reconcile_host_health(&health)
+            .expect("adopt a host serving a session");
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Ready);
+
+        let idle = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopped,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        let health = idle.client().health().await.expect("health call succeeds");
+        state
+            .reconcile_host_health(&health)
+            .expect("a session ending is not an error");
+
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Ready);
+    }
+
+    /// The other side of the same distinction: an agent with no child that
+    /// does not accept sessions has hosting switched off, and the model
+    /// follows it there.
+    #[tokio::test]
+    async fn an_agent_that_does_not_accept_sessions_is_not_hosting() {
+        let idle = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopped,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        let mut state = RuntimeState::for_test();
+        let health = idle.client().health().await.expect("health call succeeds");
+        state.reconcile_host_health(&health).expect("adopt");
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Ready);
+
+        let off = RecordingAgent::spawn(|_| ChildState::Stopped, Duration::ZERO).await;
+        let health = off.client().health().await.expect("health call succeeds");
+        state.reconcile_host_health(&health).expect("reconcile");
+
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Disabled);
+    }
+
+    /// A shell that opens over an agent which already accepts sessions adopts
+    /// that, the same as one opened over an agent serving a session.
+    #[tokio::test]
+    async fn a_freshly_started_shell_adopts_an_agent_that_accepts_sessions() {
+        let agent = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopped,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        let mut state = RuntimeState::for_test();
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Disabled);
+
+        let health = agent.client().health().await.expect("health call succeeds");
+        let result = state
+            .reconcile_host_health(&health)
+            .expect("adopting an enabled agent is not an error");
+
+        assert_eq!(result.snapshot.app.host_status, HostStatus::Ready);
+    }
+
+    /// A session that fails for good still fails the host, as before. Being
+    /// enabled does not turn an exhausted restart budget into a host worth
+    /// advertising: the operator restarts hosting, which clears it.
+    #[tokio::test]
+    async fn a_session_that_fails_for_good_still_fails_the_host() {
+        let agent =
+            RecordingAgent::spawn_with_acceptance(|_| ChildState::Failed, |_| true, Duration::ZERO)
+                .await;
+        let mut state = RuntimeState::for_test();
+        state
+            .dispatch(super::RuntimeCommand::EnableHosting)
+            .expect("enable intent applies");
+
+        let health = agent.client().health().await.expect("health call succeeds");
+        let result = state
+            .reconcile_host_health(&health)
+            .expect("a failure is not an error");
+
+        assert!(matches!(
+            result.snapshot.app.host_status,
+            HostStatus::Failed { .. }
+        ));
+        assert!(!crate::presence::advertises_presence(
+            &result.snapshot.app.host_status
+        ));
+    }
+
+    /// A session child being restarted is not a host that can take another
+    /// session, even though hosting stays enabled throughout. It is reported
+    /// `Starting`, so it is neither advertised nor shown new requests until
+    /// the child is back.
+    #[tokio::test]
+    async fn a_session_child_being_restarted_is_not_offered_new_sessions() {
+        let serving =
+            RecordingAgent::spawn_with_acceptance(|_| ChildState::Ready, |_| true, Duration::ZERO)
+                .await;
+        let mut state = RuntimeState::for_test();
+        let health = serving
+            .client()
+            .health()
+            .await
+            .expect("health call succeeds");
+        state.reconcile_host_health(&health).expect("adopt");
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Ready);
+
+        let restarting = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Backoff,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        let health = restarting
+            .client()
+            .health()
+            .await
+            .expect("health call succeeds");
+        state
+            .reconcile_host_health(&health)
+            .expect("a restart is not an error");
+
+        let status = state.snapshot().app.host_status;
+        assert_eq!(status, HostStatus::Starting);
+        assert!(!crate::presence::advertises_presence(&status));
+    }
+
+    /// A session child being stopped because its lifetime or frame liveness
+    /// ran out does not switch hosting off. The agent still accepts sessions,
+    /// and only the operator disables hosting.
+    #[tokio::test]
+    async fn a_session_child_being_stopped_does_not_switch_hosting_off() {
+        let serving =
+            RecordingAgent::spawn_with_acceptance(|_| ChildState::Ready, |_| true, Duration::ZERO)
+                .await;
+        let mut state = RuntimeState::for_test();
+        let health = serving
+            .client()
+            .health()
+            .await
+            .expect("health call succeeds");
+        state.reconcile_host_health(&health).expect("adopt");
+
+        let stopping = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopping,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        let health = stopping
+            .client()
+            .health()
+            .await
+            .expect("health call succeeds");
+        state
+            .reconcile_host_health(&health)
+            .expect("a stop is not an error");
+
+        assert_eq!(state.snapshot().app.host_status, HostStatus::Starting);
+    }
+
+    /// The host is asked before an approval reaches the broker, which cannot
+    /// take one back. Only an enabled host with no session running may take a
+    /// new one. A session in progress, or one being restarted, makes it busy;
+    /// a host that does not accept sessions is not hosting at all; and an
+    /// agent that cannot be asked is not assumed to be free.
+    #[tokio::test]
+    async fn only_an_enabled_idle_host_can_take_a_session() {
+        let idle = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Stopped,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(super::host_can_take_a_session(&idle.client()).await.is_ok());
+
+        let serving =
+            RecordingAgent::spawn_with_acceptance(|_| ChildState::Ready, |_| true, Duration::ZERO)
+                .await;
+        let restarting = RecordingAgent::spawn_with_acceptance(
+            |_| ChildState::Backoff,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await;
+        for busy in [&serving, &restarting] {
+            assert!(matches!(
+                super::host_can_take_a_session(&busy.client()).await,
+                Err(RuntimeError::CommandRejected {
+                    code: AppErrorCode::Unavailable,
+                    retryable: true,
+                })
+            ));
+        }
+
+        let off = RecordingAgent::spawn(|_| ChildState::Stopped, Duration::ZERO).await;
+        assert!(matches!(
+            super::host_can_take_a_session(&off.client()).await,
+            Err(RuntimeError::CommandRejected {
+                code: AppErrorCode::InvalidState,
+                retryable: false,
+            })
+        ));
+
+        let unreachable = HostAgentClient::with_endpoint(unreachable_endpoint());
+        assert!(matches!(
+            super::host_can_take_a_session(&unreachable).await,
+            Err(RuntimeError::StateUnavailable)
+        ));
     }
 }

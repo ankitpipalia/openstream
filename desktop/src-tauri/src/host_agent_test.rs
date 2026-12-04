@@ -50,6 +50,7 @@ fn sample_health() -> HostHealth {
         frame_liveness: openstream_host_agent::FrameLiveness::NotConfigured,
         frames_seen: 0,
         last_frame_age_ms: None,
+        accepting_sessions: true,
     }
 }
 
@@ -115,6 +116,7 @@ async fn health_round_trip_uses_typed_ipc_without_secret_fields() {
             frame_liveness: openstream_host_agent::FrameLiveness::NotConfigured,
             frames_seen: 0,
             last_frame_age_ms: None,
+            accepting_sessions: true,
         },
     })
     .await;
@@ -123,6 +125,7 @@ async fn health_round_trip_uses_typed_ipc_without_secret_fields() {
         .await
         .unwrap();
     assert_eq!(health.state, ChildState::Ready);
+    assert!(health.accepting_sessions);
     assert!(!serde_json::to_string(&health).unwrap().contains("pairing"));
 }
 

@@ -55,6 +55,12 @@ pub const RETRY_MAX: Duration = Duration::from_secs(15);
 /// why. `Starting` is excluded for the same reason -- there is nothing behind
 /// it yet, and the wait is short enough that the first beat lands as soon as
 /// it becomes `Ready`.
+///
+/// `Ready` does not mean a session is running. A host with hosting enabled and
+/// no session is `Ready` once its agent reports that it accepts sessions,
+/// because a host child is started only for a session that has been approved.
+/// Requiring a running child here would mean no host is ever advertised: the
+/// request that would start one could never be made.
 #[must_use]
 pub fn advertises_presence(status: &HostStatus) -> bool {
     matches!(status, HostStatus::Ready)

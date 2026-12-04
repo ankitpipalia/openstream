@@ -38,7 +38,9 @@ pub enum HostPhase {
     ///
     /// This can last indefinitely and is not a fault. The establishment
     /// protocol deliberately allows a host to be started long before its
-    /// client, so nothing here may be given a deadline.
+    /// client, so this phase has no deadline of its own. The one bound is the
+    /// host agent's, for a child it started for an approved session, whose
+    /// requester is already on its way.
     WaitingForPeer,
     /// A peer is present and the session is being established.
     Negotiating,

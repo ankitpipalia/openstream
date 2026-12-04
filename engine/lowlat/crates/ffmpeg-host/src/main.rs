@@ -137,8 +137,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(spec) => parse_stun_servers(&spec)?,
         Err(_) => Vec::new(),
     };
-    // No deadline attached, here or in the agent: a host is routinely started
-    // long before its client, and that wait is the protocol working.
+    // No deadline attached here: a host is routinely started long before its
+    // client, and that wait is the protocol working. The host agent bounds it
+    // only for a child it started for an approved session, whose requester is
+    // already on its way (`APPROVED_SESSION_PEER_DEADLINE`).
     frame_heartbeat.set_phase(HostPhase::WaitingForPeer);
     let mut session =
         PeerSession::establish_configured(&origin, &pairing, Role::Host, bind, &stun_servers)

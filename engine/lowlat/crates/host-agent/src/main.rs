@@ -3,9 +3,9 @@
 #[cfg(unix)]
 mod unix_main {
     use openstream_host_agent::{
-        AgentError, AgentIpcCommand, AgentIpcRequest, AgentIpcResponse,
-        HOST_AGENT_PROTOCOL_VERSION, HostAgent, HostAgentConfig, HostBackend, HostErrorCode,
-        run_preflight,
+        APPROVED_SESSION_PEER_DEADLINE, AgentError, AgentIpcCommand, AgentIpcRequest,
+        AgentIpcResponse, HOST_AGENT_PROTOCOL_VERSION, HostAgent, HostAgentCommand,
+        HostAgentConfig, HostBackend, HostErrorCode, run_preflight,
     };
     use openstream_local_ipc::{Endpoint, IpcError, read_frame, write_frame};
     use openstream_settings::{
@@ -65,16 +65,19 @@ mod unix_main {
         let mut sigterm = signal(SignalKind::terminate())
             .map_err(|error| format!("could not install SIGTERM handler: {error}"))?;
 
-        // Start a child at launch only when this agent's effective startup
-        // configuration says the machine hosts. A freshly opened shell can
-        // still reconcile an already-running service, and future settings
-        // changes use the typed StartWithSettings path below.
+        // Enable hosting at launch only when this agent's effective startup
+        // configuration says the machine hosts. Enabling accepts sessions; a
+        // child is spawned now only if that configuration already names a
+        // session. A freshly opened shell can still reconcile an
+        // already-running service, and future settings changes use the typed
+        // StartWithSettings path below.
         if host_enabled {
             let mut guard = agent.lock().await;
             let events = guard
-                .start(Instant::now())
+                .enable_hosting(Instant::now())
                 .map_err(|error| error.to_string())?;
             log_events(&events);
+            eprintln!("OpenStream host agent: hosting is enabled; accepting sessions");
         } else {
             eprintln!(
                 "OpenStream host agent: hosting is disabled in this agent's startup configuration; waiting for a Start request"
@@ -241,36 +244,44 @@ mod unix_main {
                     // it names is a bearer capability, and the ownership and
                     // permission checks are what stop this command being a way
                     // to read an arbitrary file as one.
-                    startup.config = startup
-                        .config
-                        .with_pairing_file(&pairing_file)
+                    startup.config = approved_session_config(startup.config, &pairing_file)
                         .map_err(|error| error.to_string())?;
                     Ok(startup)
                 }),
             ),
             _ => None,
         };
+        // Only a session's own request spawns a host child. Every other start
+        // enables hosting, which accepts sessions; see
+        // `HostAgent::enable_hosting` for why the two are not the same.
+        let starts_session = matches!(request.command, AgentIpcCommand::StartSession { .. });
         let mut guard = agent.lock().await;
+        let now = Instant::now();
         let outcome = if let Some(prepared) = prepared {
             match prepared {
-                Ok(startup) if startup.report.reason.is_none() => guard
-                    .replace_config(startup.config)
-                    .and_then(|_| guard.start(Instant::now())),
+                Ok(startup) if startup.report.reason.is_none() => {
+                    if starts_session {
+                        guard
+                            .replace_config(startup.config)
+                            .and_then(|()| guard.start(now))
+                    } else {
+                        guard.enable_hosting_with(startup.config, now)
+                    }
+                }
                 Ok(_) | Err(_) => Err(AgentError::InvalidConfig),
             }
         } else {
-            let command = match request.command {
-                AgentIpcCommand::Start => openstream_host_agent::HostAgentCommand::Start,
-                AgentIpcCommand::Stop => openstream_host_agent::HostAgentCommand::Stop,
-                AgentIpcCommand::Tick => openstream_host_agent::HostAgentCommand::Tick,
+            match request.command {
+                AgentIpcCommand::Start => guard.enable_hosting(now),
+                AgentIpcCommand::Stop => guard.dispatch(HostAgentCommand::Stop, now),
+                AgentIpcCommand::Tick => guard.dispatch(HostAgentCommand::Tick, now),
                 AgentIpcCommand::Health
                 | AgentIpcCommand::Shutdown
                 | AgentIpcCommand::StartWithSettings { .. }
                 | AgentIpcCommand::StartSession { .. } => {
-                    openstream_host_agent::HostAgentCommand::Shutdown
+                    guard.dispatch(HostAgentCommand::Shutdown, now)
                 }
-            };
-            guard.dispatch(command, Instant::now())
+            }
         };
         match outcome {
             Ok(events) => {
@@ -291,6 +302,20 @@ mod unix_main {
                 }
             }
         }
+    }
+
+    /// The configuration for a session the desktop shell approved.
+    ///
+    /// It carries the session's pairing, and a deadline for the session's peer
+    /// to arrive: the requester is already on its way, so one that never comes
+    /// must not hold the host. See `APPROVED_SESSION_PEER_DEADLINE`.
+    fn approved_session_config(
+        config: HostAgentConfig,
+        pairing_file: &str,
+    ) -> Result<HostAgentConfig, AgentError> {
+        config
+            .with_pairing_file(pairing_file)?
+            .with_peer_arrival_deadline(APPROVED_SESSION_PEER_DEADLINE)
     }
 
     fn error_code(_last_error: Option<HostErrorCode>, error: AgentError) -> HostErrorCode {
@@ -522,11 +547,12 @@ mod unix_main {
     #[cfg(test)]
     mod tests {
         use super::{
-            error_code, native_drm_reachable_with, native_drm_usable_with,
+            approved_session_config, error_code, native_drm_reachable_with, native_drm_usable_with,
             pairing_file_from_environment_with,
         };
         use openstream_host_agent::{
-            AgentError, HostAgentConfig, HostBackend, HostErrorCode, run_preflight,
+            APPROVED_SESSION_PEER_DEADLINE, AgentError, HostAgentConfig, HostBackend,
+            HostErrorCode, run_preflight,
         };
         use openstream_settings::default_config;
         use std::ffi::OsString;
@@ -563,6 +589,27 @@ mod unix_main {
                 pairing_file_from_environment_with(environment).expect("pairing file path");
 
             assert_eq!(projected, path);
+            fs::remove_file(path).expect("remove pairing fixture");
+        }
+
+        /// A session the shell approved carries its pairing and a deadline
+        /// for its peer, so an approval nobody follows up cannot hold the
+        /// host. A configuration with neither, as the agent's own startup
+        /// one is, waits for its peer for ever.
+        #[test]
+        fn an_approved_session_is_given_a_peer_arrival_deadline() {
+            let path = private_pairing_file("approved-session");
+            let config = HostAgentConfig::from_settings(&default_config(), "host").expect("config");
+            assert_eq!(config.peer_arrival_deadline(), None);
+
+            let session = approved_session_config(config, path.to_str().expect("utf-8 path"))
+                .expect("approved session config");
+
+            assert_eq!(
+                session.peer_arrival_deadline(),
+                Some(APPROVED_SESSION_PEER_DEADLINE)
+            );
+            assert!(session.child().pairing_file().is_some());
             fs::remove_file(path).expect("remove pairing fixture");
         }
 
