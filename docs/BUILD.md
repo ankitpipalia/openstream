@@ -207,7 +207,9 @@ If no key is configured the broker starts and refuses every session. That is the
 intended posture, not a fault.
 
 `openstream-host-broker provision-grant-key` writes a key you already hold,
-reading hex on stdin, for the case where enrolment happened elsewhere.
+reading hex on stdin, for the case where enrolment happened elsewhere. It
+stores the 32 bytes the hex decodes to: the file holds the raw key, and the
+broker refuses one of any other length, hex text included.
 
 ### Where the desktop app fits, and where it must not
 

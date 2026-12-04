@@ -25,6 +25,12 @@
 //! object. Checking a path and then opening it is a race the service wins by
 //! swapping the file in between.
 //!
+//! **The file is the key.** It holds exactly [`KEY_LEN`] raw bytes and nothing
+//! else, and [`read`] refuses any other length rather than trimming it: the
+//! key is random, so a trailing newline or space is part of it often enough to
+//! matter. Hex is only how the key travels; [`from_hex`] decodes it before it
+//! is written.
+//!
 //! Not Linux-gated. The file handling is ordinary Unix and is tested on every
 //! Unix CI runner, which is the point -- the Linux-only half of this crate
 //! cannot be tested anywhere the maintainer usually works.
@@ -51,9 +57,14 @@ const DIRECTORY_OTHERS_WRITE: u32 = 0o022;
 #[allow(clippy::unnecessary_cast)]
 const STICKY: u32 = libc::S_ISVTX as u32;
 
-/// Largest key file accepted. A grant key is a handful of bytes; this stops a
-/// wrong path from reading something enormous into memory.
-const MAX_KEY_BYTES: u64 = 4096;
+/// The length of a grant key, in bytes.
+///
+/// What the control plane issues: 32 bytes from its CSPRNG (`GRANT_KEY_LEN` in
+/// `signal-server`'s `control_plane.rs`), a full HMAC-SHA256 block. They travel
+/// as 64 hex digits and are stored here as the raw bytes. [`read`] and
+/// [`PreparedKeyFile::commit`] both refuse any other length, so a key that
+/// would fail every grant is refused where the refusal can say why.
+pub const KEY_LEN: usize = 32;
 
 /// Refuse a path any other user could have tampered with.
 ///
@@ -126,11 +137,15 @@ fn check_directory_chain(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the grant key, refusing one that is not private.
+/// Read the grant key, refusing one that is not private or is not a key.
 ///
-/// Trailing whitespace is stripped. A key written by `echo` or left by an
-/// editor carries a newline, and a key that differs from the control plane's by
-/// one byte fails every grant with nothing in the logs to say why.
+/// The file holds exactly [`KEY_LEN`] raw bytes, as both writers store them,
+/// and nothing is trimmed. This used to strip trailing whitespace, for keys
+/// written by `echo`, but the key is random: its last byte is a tab, newline,
+/// form feed, carriage return or space about one time in fifty, and stripping
+/// shortened exactly those keys. HMAC takes a key of any length, so the short
+/// key loaded without complaint and every grant for that machine then failed
+/// to verify. A file of any other length is refused, saying what it holds.
 pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -185,25 +200,37 @@ pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
             ),
         ));
     }
-    let mut key = Vec::new();
-    (&file).take(MAX_KEY_BYTES + 1).read_to_end(&mut key)?;
-    if key.len() as u64 > MAX_KEY_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("{} is larger than a key should ever be", path.display()),
-        ));
+    let mut key = Vec::with_capacity(KEY_LEN + 1);
+    // One byte past a key is enough to tell a longer file from a key, and it
+    // bounds what a wrong path can make the broker read into memory.
+    (&file).take(KEY_LEN as u64 + 1).read_to_end(&mut key)?;
+    if key.len() != KEY_LEN {
+        // The read stops one byte past a key, so the size to report is the
+        // file's own, from the same descriptor.
+        return Err(wrong_length(path, metadata.len()));
     }
-    let trimmed = key
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map_or(&key[..0], |last| &key[..=last]);
-    if trimmed.is_empty() {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("{} is empty", path.display()),
-        ));
-    }
-    Ok(trimmed.to_vec())
+    Ok(key)
+}
+
+/// The refusal for a key file that is not [`KEY_LEN`] bytes long.
+fn wrong_length(path: &Path, length: u64) -> Error {
+    // Hex is how the key travels, so hex text is the likeliest wrong content:
+    // 64 digits, and a newline if `echo` or an editor wrote it.
+    let hex = 2 * KEY_LEN as u64;
+    let hint = if length == hex || length == hex + 1 {
+        "; that is the size of the key as hex text, but the file holds the raw bytes -- \
+         `openstream-host-broker provision-grant-key` decodes hex from stdin and writes them"
+    } else {
+        ""
+    };
+    Error::new(
+        ErrorKind::InvalidData,
+        format!(
+            "{} is {length} bytes, but a grant key is exactly {KEY_LEN} raw bytes and a key of \
+             any other length fails every grant{hint}",
+            path.display()
+        ),
+    )
 }
 
 /// A destination proved ready to receive the grant key.
@@ -271,14 +298,22 @@ impl PreparedKeyFile {
     /// key or none rather than a truncated one -- a half-written key fails
     /// every grant, and the failure looks like a control-plane problem rather
     /// than a local one.
+    ///
+    /// A key that is not [`KEY_LEN`] bytes is refused before anything is
+    /// written. [`read`] would refuse the file, and finding that out here is
+    /// what lets enrolment roll the device back instead of leaving a broker
+    /// that cannot start.
     pub fn commit(mut self, key: &[u8]) -> Result<()> {
         use std::io::Write;
 
-        if key.is_empty() {
+        if key.len() != KEY_LEN {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "refusing to write an empty grant key: it would authorise nothing and \
-                 the broker would report it as unconfigured",
+                format!(
+                    "refusing to write a {}-byte grant key: a grant key is exactly {KEY_LEN} \
+                     bytes, and the broker refuses a key file of any other length",
+                    key.len()
+                ),
             ));
         }
         let Some((staging, mut file)) = self.staging.take() else {
@@ -419,7 +454,9 @@ pub fn write(path: impl AsRef<Path>, key: &[u8]) -> Result<()> {
 ///
 /// The control plane hands the key out as hex, which is what survives being
 /// pasted into an installer prompt or piped through a shell without a
-/// transcoding step that could corrupt it silently.
+/// transcoding step that could corrupt it silently. Whitespace around the
+/// digits is trimmed: in hex it cannot be part of the key, unlike in the
+/// decoded bytes [`read`] returns.
 pub fn from_hex(hex: &str) -> Result<Vec<u8>> {
     let hex = hex.trim();
     if hex.is_empty() {
@@ -474,24 +511,115 @@ mod tests {
         }
     }
 
+    /// A key of the right length with every byte `fill`, so tests can tell
+    /// keys apart without spelling out 32 bytes each.
+    fn key_of(fill: u8) -> [u8; KEY_LEN] {
+        [fill; KEY_LEN]
+    }
+
+    /// Put `contents` at `path` as a file [`read`] accepts on every count but
+    /// what it holds: 0600 and owned by this process. For contents [`write`]
+    /// refuses to produce.
+    fn seed(path: &Path, contents: &[u8]) {
+        std::fs::write(path, contents).expect("seed");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// `key` as the control plane hands it out: lowercase hex, here with the
+    /// newline it carries when piped in on stdin.
+    fn hex_line(key: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        let mut hex = String::with_capacity(2 * key.len() + 1);
+        for byte in key {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        hex.push('\n');
+        hex
+    }
+
     #[test]
     fn a_written_key_reads_back_exactly() {
         let dir = TempDir::new("roundtrip");
         let path = dir.join("grant.key");
-        write(&path, b"\x00\x01\xfe\xffsecret").expect("write");
+        // Opaque bytes, NUL and the top of the range included.
+        let mut key = key_of(b's');
+        key[..4].copy_from_slice(b"\x00\x01\xfe\xff");
+        write(&path, &key).expect("write");
         assert_eq!(
             read(&path).expect("read"),
-            b"\x00\x01\xfe\xffsecret",
+            key,
             "the key must survive the round trip byte for byte; a key that \
              differs by one byte fails every grant with no diagnostic"
         );
+    }
+
+    /// The regression test for a broker that refused every session on about
+    /// one machine in fifty.
+    ///
+    /// `read` used to strip trailing ASCII whitespace. The key is 32 random
+    /// bytes, so its last byte is 0x09, 0x0A, 0x0C, 0x0D or 0x20 about one
+    /// time in fifty, and those keys loaded a byte short. HMAC takes a key of
+    /// any length, so nothing complained until every grant for that machine
+    /// failed its tag.
+    ///
+    /// Both writers run as they do for real -- `openstream-enrol` decodes the
+    /// control plane's hex and commits a prepared file, `provision-grant-key`
+    /// decodes hex from stdin and writes -- and the key each leaves must
+    /// verify a grant the control plane tagged with the whole key.
+    #[test]
+    fn a_key_ending_in_whitespace_bytes_reads_back_whole_and_verifies_grants() {
+        use openstream_host_ipc::grant::SessionGrant;
+        use openstream_host_ipc::token::Capabilities;
+
+        let grant = SessionGrant {
+            session_id: "session-1".into(),
+            requester_device_id: "the-peer".into(),
+            target_device_id: "this-machine".into(),
+            capabilities: Capabilities::CAPTURE,
+            issued_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            nonce: 7,
+        };
+        // Every byte `is_ascii_whitespace` matches, then a run of them, which
+        // the old trim removed all of.
+        let endings: [&[u8]; 6] = [b"\n", b" ", b"\t", b"\x0c", b"\r", b"\r\n "];
+        for (case, ending) in endings.into_iter().enumerate() {
+            let mut key = key_of(0x5a);
+            key[KEY_LEN - ending.len()..].copy_from_slice(ending);
+            let hex = hex_line(&key);
+            let dir = TempDir::new(&format!("whitespace-tail-{case}"));
+
+            let enrolled = dir.join("enrolled.key");
+            prepare(&enrolled)
+                .expect("prepare")
+                .commit(&from_hex(&hex).expect("hex"))
+                .expect("commit");
+            let provisioned = dir.join("provisioned.key");
+            write(&provisioned, &from_hex(&hex).expect("hex")).expect("write");
+
+            let tagged = grant.encode(&key);
+            for path in [&enrolled, &provisioned] {
+                let loaded = read(path).expect("read");
+                assert_eq!(
+                    loaded,
+                    key,
+                    "a key ending {ending:02x?} must read back whole"
+                );
+                assert_eq!(
+                    SessionGrant::decode_and_verify(&tagged, &loaded, 30_000, "this-machine"),
+                    Ok(grant.clone()),
+                    "a grant tagged with the whole key must verify against the key read back"
+                );
+            }
+        }
     }
 
     #[test]
     fn a_written_key_is_private_to_its_owner() {
         let dir = TempDir::new("mode");
         let path = dir.join("grant.key");
-        write(&path, b"secret").expect("write");
+        write(&path, &key_of(b's')).expect("write");
         let mode = std::fs::metadata(&path)
             .expect("metadata")
             .permissions()
@@ -508,7 +636,7 @@ mod tests {
     fn a_key_anyone_can_read_is_refused() {
         let dir = TempDir::new("loose");
         let path = dir.join("grant.key");
-        std::fs::write(&path, b"secret").expect("seed");
+        std::fs::write(&path, key_of(b's')).expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let error = read(&path).expect_err("a world-readable key must be refused");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
@@ -520,7 +648,7 @@ mod tests {
         // the mode that would actually leak in production -- not 0644.
         let dir = TempDir::new("group");
         let path = dir.join("grant.key");
-        std::fs::write(&path, b"secret").expect("seed");
+        std::fs::write(&path, key_of(b's')).expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         let error = read(&path).expect_err("a group-readable key must be refused");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
@@ -535,21 +663,30 @@ mod tests {
         let path = dir.join("grant.key");
         std::fs::write(&path, b"old").expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        write(&path, b"new").expect("write");
+        write(&path, &key_of(b'n')).expect("write");
         let mode = std::fs::metadata(&path)
             .expect("metadata")
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "provisioning must repair a loose mode");
-        assert_eq!(read(&path).expect("read"), b"new");
+        assert_eq!(read(&path).expect("read"), key_of(b'n'));
     }
 
+    /// Nothing in the file is trimmed, so a newline after the key makes it a
+    /// file that is not a key.
+    ///
+    /// This asserted the opposite until the trim was found to shorten real
+    /// keys -- see the whitespace-ending test above. Neither writer appends
+    /// anything, so 33 bytes is refused rather than repaired.
     #[test]
-    fn trailing_whitespace_is_not_part_of_the_key() {
+    fn a_newline_after_the_key_is_refused_not_trimmed() {
         let dir = TempDir::new("newline");
         let path = dir.join("grant.key");
-        write(&path, b"secret\n").expect("write");
-        assert_eq!(read(&path).expect("read"), b"secret");
+        let mut contents = key_of(b'k').to_vec();
+        contents.push(b'\n');
+        seed(&path, &contents);
+        let error = read(&path).expect_err("33 bytes is not a key");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -560,23 +697,51 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_key_is_refused_on_read() {
-        let dir = TempDir::new("empty-read");
+    fn a_key_file_of_any_other_length_is_refused_saying_what_it_holds() {
+        let dir = TempDir::new("length");
         let path = dir.join("grant.key");
-        std::fs::write(&path, b"   \n").expect("seed");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        let error = read(&path).expect_err("a whitespace-only key must be refused");
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let short = [b'k'; KEY_LEN - 1];
+        let long = [b'k'; KEY_LEN + 1];
+        let cases: [&[u8]; 4] = [b"", b"   \n", &short, &long];
+        for contents in cases {
+            seed(&path, contents);
+            let error = read(&path).expect_err("only a key's length is a key");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            let length = contents.len();
+            assert!(
+                error.to_string().contains(&format!(" is {length} bytes")),
+                "the refusal must say what it found: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_file_holding_hex_text_is_refused_and_says_how_to_install_it() {
+        // Hex is how the key travels, so hex is what a hand-made key file is
+        // likeliest to hold -- and it used to load, as 64 wrong bytes.
+        let dir = TempDir::new("hex-text");
+        let path = dir.join("grant.key");
+        let line = hex_line(&key_of(0x5a));
+        for contents in [line.trim_end(), line.as_str()] {
+            seed(&path, contents.as_bytes());
+            let error = read(&path).expect_err("hex text is not the key");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(
+                error.to_string().contains("provision-grant-key"),
+                "the refusal must say how to install a hex key: {error}"
+            );
+        }
     }
 
     #[test]
     fn a_symlink_to_another_key_is_refused() {
         // The attack this blocks: leave a private-looking symlink where the
         // broker expects its key, pointing at a key the attacker wrote. Mode
-        // bits on a symlink say nothing about its target.
+        // bits on a symlink say nothing about its target. The target is a
+        // well-formed key, so the link is the only thing wrong.
         let dir = TempDir::new("symlink");
         let real = dir.join("attacker.key");
-        std::fs::write(&real, b"forged").expect("seed");
+        std::fs::write(&real, key_of(b'f')).expect("seed");
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let link = dir.join("grant.key");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
@@ -597,7 +762,7 @@ mod tests {
         std::fs::create_dir_all(&inner).expect("mkdir");
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o777)).expect("chmod");
         let path = inner.join("grant.key");
-        std::fs::write(&path, b"secret").expect("seed");
+        std::fs::write(&path, key_of(b's')).expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let error = read(&path).expect_err("a world-writable parent must be refused");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
@@ -612,8 +777,8 @@ mod tests {
         std::fs::create_dir_all(&inner).expect("mkdir");
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         let path = inner.join("grant.key");
-        write(&path, b"secret").expect("write");
-        assert_eq!(read(&path).expect("read"), b"secret");
+        write(&path, &key_of(b's')).expect("write");
+        assert_eq!(read(&path).expect("read"), key_of(b's'));
     }
 
     #[test]
@@ -634,20 +799,20 @@ mod tests {
         // and symlink tests above, which share its code path.
         let dir = TempDir::new("owner");
         let path = dir.join("grant.key");
-        write(&path, b"secret").expect("write");
+        write(&path, &key_of(b's')).expect("write");
         // SAFETY: geteuid cannot fail.
         let uid = unsafe { libc::geteuid() };
         let owner = std::fs::metadata(&path).expect("metadata").uid();
         assert_eq!(owner, uid, "the test's own file is owned by the test");
-        assert_eq!(read(&path).expect("read"), b"secret");
+        assert_eq!(read(&path).expect("read"), key_of(b's'));
     }
 
     #[test]
     fn an_enormous_file_is_refused_rather_than_read() {
         let dir = TempDir::new("huge");
         let path = dir.join("grant.key");
-        let oversized = vec![b'a'; usize::try_from(MAX_KEY_BYTES).expect("fits") + 10];
-        write(&path, &oversized).expect("write");
+        let oversized = vec![b'a'; 1 << 16];
+        seed(&path, &oversized);
         let error = read(&path).expect_err("an oversized key must be refused");
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
@@ -669,7 +834,7 @@ mod tests {
         std::fs::create_dir_all(&inner).expect("mkdir");
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o777)).expect("chmod");
         let path = inner.join("grant.key");
-        write(&path, b"secret").expect("write");
+        write(&path, &key_of(b's')).expect("write");
         assert_eq!(
             std::fs::metadata(&inner)
                 .expect("metadata")
@@ -681,7 +846,7 @@ mod tests {
         );
         assert_eq!(
             read(&path).expect("a freshly installed key must read back"),
-            b"secret"
+            key_of(b's')
         );
     }
 
@@ -745,8 +910,8 @@ mod tests {
             "the destination must not exist until commit"
         );
 
-        prepared.commit(b"secret").expect("commit");
-        assert_eq!(read(&path).expect("read"), b"secret");
+        prepared.commit(&key_of(b's')).expect("commit");
+        assert_eq!(read(&path).expect("read"), key_of(b's'));
         let left: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
             .expect("readdir")
             .filter_map(std::result::Result::ok)
@@ -784,9 +949,9 @@ mod tests {
         std::fs::write(&stale, b"leftover").expect("seed");
         prepare(&path)
             .expect("prepare")
-            .commit(b"secret")
+            .commit(&key_of(b's'))
             .expect("commit");
-        assert_eq!(read(&path).expect("read"), b"secret");
+        assert_eq!(read(&path).expect("read"), key_of(b's'));
     }
 
     #[test]
@@ -801,6 +966,31 @@ mod tests {
             .expect_err("empty key");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(!path.exists(), "no file may be left for an empty key");
+    }
+
+    #[test]
+    fn a_key_of_any_other_length_is_refused_before_it_is_written() {
+        // `read` would refuse it, and the broker's next start is too late to
+        // find out: enrolment can only roll the device back while it still
+        // holds the error.
+        let dir = TempDir::new("wrong-length-key");
+        let path = dir.join("grant.key");
+        for length in [1, KEY_LEN - 1, KEY_LEN + 1, 2 * KEY_LEN] {
+            let key = vec![0x5a; length];
+            let error = prepare(&path)
+                .expect("prepare")
+                .commit(&key)
+                .expect_err("a key of the wrong length");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{length} bytes");
+            let error = write(&path, &key).expect_err("a key of the wrong length");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{length} bytes");
+        }
+        let left: Vec<_> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("readdir")
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert!(left.is_empty(), "a refused key left {left:?}");
     }
 
     #[test]

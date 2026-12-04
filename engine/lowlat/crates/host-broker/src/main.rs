@@ -99,10 +99,11 @@ async fn run() -> std::io::Result<()> {
     //
     // `grant_key::read` enforces the rest: the file must be owned by this
     // process's own user, be a regular file opened O_NOFOLLOW, carry no access
-    // for group or other, and sit under directories nobody else can write. Mode
-    // alone would not do it -- a file owned by the machine service with mode
-    // 0600 is private to the machine service, and a privileged reader would
-    // happily verify approvals against a key that process chose.
+    // for group or other, sit under directories nobody else can write, and
+    // hold exactly the key's 32 raw bytes, untrimmed. Mode alone would not do
+    // it -- a file owned by the machine service with mode 0600 is private to
+    // the machine service, and a privileged reader would happily verify
+    // approvals against a key that process chose.
     let authority = match std::env::var("OPENSTREAM_BROKER_GRANT_KEY_FILE") {
         Ok(path) => {
             let key = openstream_host_broker::grant_key::read(&path)?;
@@ -157,7 +158,8 @@ async fn run() -> std::io::Result<()> {
 ///
 /// The destination is `OPENSTREAM_BROKER_GRANT_KEY_FILE`, the same variable the
 /// broker reads at startup, so a machine cannot be provisioned to one path and
-/// then run against another.
+/// then run against another. What lands there is the decoded key, its 32 raw
+/// bytes; a key of any other length is refused here rather than at startup.
 #[cfg(target_os = "linux")]
 fn provision_grant_key() -> std::io::Result<String> {
     use std::io::Read;
