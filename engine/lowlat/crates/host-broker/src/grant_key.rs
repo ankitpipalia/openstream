@@ -602,8 +602,7 @@ mod tests {
             for path in [&enrolled, &provisioned] {
                 let loaded = read(path).expect("read");
                 assert_eq!(
-                    loaded,
-                    key,
+                    loaded, key,
                     "a key ending {ending:02x?} must read back whole"
                 );
                 assert_eq!(
