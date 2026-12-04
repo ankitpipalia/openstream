@@ -227,7 +227,9 @@ The nonce is twelve bytes: four zero bytes followed by the eight-byte packet
 counter. A sender counter is never reused for a session. A receiver keeps a
 64-packet sliding replay window, accepts bounded reordering, rejects duplicate
 counters, and rejects packets older than the window. Length checks happen
-before allocating plaintext storage.
+before allocating plaintext storage. A session drops any datagram it rejects,
+whether for the replay window, authentication, or framing, and counts it in
+`SessionStats::dropped_datagrams`; a rejected datagram never ends the session.
 
 The code is in
 [`engine/lowlat/crates/protocol`](../engine/lowlat/crates/protocol), with the

@@ -598,6 +598,14 @@ pub struct SessionStats {
     pub sent_wire_bytes: u64,
     pub received_packets: u64,
     pub received_payload_bytes: u64,
+    /// Received datagrams the session discarded rather than failing on:
+    /// ones that did not authenticate, repeated a counter, arrived 64 or
+    /// more counters behind the newest one accepted, or were not OpenStream
+    /// datagrams at all, such as a relay-registration ACK that lands after
+    /// probing. Networks duplicate and reorder datagrams, so a drop is not
+    /// an error; counting it keeps it visible.
+    #[serde(default)]
+    pub dropped_datagrams: u64,
 }
 
 /// Result of one non-blocking outbound scheduler flush.
@@ -3631,6 +3639,12 @@ impl PeerSession {
     }
 
     /// Receive and authenticate one encrypted data packet.
+    ///
+    /// A datagram that does not open, whether it fails authentication, the
+    /// replay window, or framing, is dropped and counted in
+    /// [`SessionStats::dropped_datagrams`] rather than returned as an error,
+    /// so a duplicated or late datagram cannot end the session. A dropped
+    /// datagram is not peer activity for [`Self::last_peer_activity_age`].
     pub async fn recv(&mut self) -> Result<Packet, Error> {
         if let Some(packet) = self.migration_inbox.pop_front() {
             return Ok(packet);
@@ -3766,7 +3780,6 @@ impl PeerSession {
         let mut prepared_bytes = [0; MAX_DATAGRAM];
         let active_slot = PathSlot(self.path_generation());
         let active = self.path.active().backend();
-        let active_is_ice = matches!(active, PeerPathBackend::Ice(_));
         let prepared = self.path.prepared.as_ref().filter(|_| {
             self.opening
                 .as_ref()
@@ -3805,15 +3818,17 @@ impl PeerSession {
         };
         let packet = match self.cipher.open(&bytes) {
             Ok(packet) => packet,
-            // The multiplexer must survive delayed/replayed probes and relay
-            // registration ACKs without tearing down a migration.
-            Err(_) if self.migration_enabled => return Ok(None),
-            Err(error) => {
-                return Err(if active_is_ice {
-                    Error::InvalidMessage(error.to_string())
-                } else {
-                    Error::Transport(openstream_transport::Error::Protocol(error))
-                });
+            // A datagram that does not open is dropped and counted, never
+            // fatal, on every path and whether or not migration was
+            // negotiated. Networks duplicate and reorder datagrams, a relay
+            // registration ACK can land after probing, and anyone on the path
+            // can inject bytes, so one bad datagram must not end the session;
+            // DTLS and QUIC discard such records for the same reason. Peer
+            // liveness still rests on authenticated traffic alone:
+            // `last_peer_activity` is not touched here.
+            Err(_) => {
+                self.stats.dropped_datagrams = self.stats.dropped_datagrams.saturating_add(1);
+                return Ok(None);
             }
         };
         self.last_peer_activity = Instant::now();
@@ -7104,6 +7119,73 @@ mod tests {
             sample.received_wire_bytes,
             u64::try_from(sent_application).expect("wire length fits")
         );
+    }
+
+    /// A relay can acknowledge a registration twice, and a network can
+    /// duplicate or reorder datagrams. None of that may end a session,
+    /// whether or not path migration was negotiated: each such datagram is
+    /// dropped and counted, and the next authenticated packet still arrives.
+    #[tokio::test]
+    async fn duplicated_late_and_foreign_datagrams_are_dropped_and_counted() {
+        for migration_enabled in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut receiver = UdpTransport::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            raw.connect(receiver.local_addr().unwrap()).await.unwrap();
+            receiver.connect(raw.local_addr().unwrap()).await.unwrap();
+            let mut peer = direct_test_session(receiver);
+            peer.migration_enabled = migration_enabled;
+
+            let mut cipher = CipherSession::new(TEST_KEY, TEST_KEY);
+            let mut seal = |payload: &[u8]| {
+                cipher
+                    .seal(Kind::Input, 1, 0, payload)
+                    .expect("seal test datagram")
+            };
+            // Counter 0, held back until the receiver has accepted counter 64.
+            let late = seal(b"late");
+            let first = seal(b"first");
+            for _ in 2..64 {
+                let _ = seal(b"never sent");
+            }
+            let newest = seal(b"newest");
+            let after = seal(b"after");
+
+            raw.send(&first).await.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+                .await
+                .expect("first datagram arrives")
+                .expect("first datagram authenticates");
+            assert_eq!(packet.payload, b"first");
+            assert_eq!(peer.stats().dropped_datagrams, 0);
+
+            // A relay-registration ACK that missed the probe loop, then the
+            // same encrypted datagram a second time.
+            raw.send(&openstream_protocol::relay::encode_ack(RelayRole::Host))
+                .await
+                .unwrap();
+            raw.send(&first).await.unwrap();
+            raw.send(&newest).await.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+                .await
+                .expect("datagram after a stray ACK and a duplicate arrives")
+                .expect("a stray ACK or a duplicate does not end the session");
+            assert_eq!(packet.payload, b"newest", "migration: {migration_enabled}");
+            assert_eq!(peer.stats().dropped_datagrams, 2);
+
+            // Counter 0 is now 64 behind counter 64, outside the replay window.
+            raw.send(&late).await.unwrap();
+            raw.send(&after).await.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(5), peer.recv())
+                .await
+                .expect("datagram after a late one arrives")
+                .expect("a late datagram does not end the session");
+            assert_eq!(packet.payload, b"after", "migration: {migration_enabled}");
+            let stats = peer.stats();
+            assert_eq!(stats.dropped_datagrams, 3);
+            assert_eq!(stats.received_packets, 3, "drops are not deliveries");
+        }
     }
 
     #[tokio::test]
