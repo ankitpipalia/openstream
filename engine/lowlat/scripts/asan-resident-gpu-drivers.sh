@@ -16,6 +16,15 @@
 # LLVM forced into them.
 set -eu
 
+# Only the crates whose tests load a GPU driver. Preloading into every
+# executable gives each new thread the drivers' thread-local storage, which
+# the sanitizer then quarantines, and the lowlat-net churn test measures
+# exactly that growth.
+case "$1" in
+    */build/lowlat-capture/*|*/build/lowlat-encode/*|*/build/lowlat-host/*|*/build/openstream-desktop-client/*) ;;
+    *) exec "$@" ;;
+esac
+
 preload=""
 for library in \
     /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
