@@ -6,10 +6,12 @@
 //! produce a grant or verify one, which is precisely what makes the broker's
 //! check worth anything.
 //!
-//! This module is the seam where the grant is chosen. It is separate from the
-//! Linux-only peer loop so it can be tested on any platform -- the rule it
-//! encodes is a security rule, and a security rule that is only exercised on the
-//! maintainer's least-available machine is one that rots.
+//! This module is the seam where the grant is chosen and decoded. It is separate
+//! from the Linux-only peer loop so it can be tested on any platform -- the rule
+//! it encodes is a security rule, and a security rule that is only exercised on
+//! the maintainer's least-available machine is one that rots. The `broker_smoke`
+//! example uses it too, so the approval it presents is chosen and decoded
+//! exactly as the service's would be.
 
 /// Where a relayed approval came from, for the log line and for the tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +47,37 @@ pub fn select(pairing_grant: Option<&str>, environment_grant: Option<&str>) -> A
     ApprovalSource::None
 }
 
+/// Decode a hex-encoded approval: the form the control plane issues one in, and
+/// the form the pairing file and `OPENSTREAM_SESSION_APPROVAL` carry it in.
+///
+/// `None` unless the input, once surrounding whitespace is trimmed, is a
+/// non-empty, even-length run of hex digits. What to do about `None` is the
+/// caller's decision: the service relays an empty approval, which the broker
+/// refuses, and `broker_smoke` stops before it contacts the broker. Nothing here
+/// repairs a malformed approval, because a repaired approval is one nobody
+/// issued.
+#[must_use]
+pub fn decode(hex: &str) -> Option<Vec<u8>> {
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| match pair {
+            [high, low] => {
+                let high = char::from(*high).to_digit(16)?;
+                let low = char::from(*low).to_digit(16)?;
+                u8::try_from(high * 16 + low).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ApprovalSource, select};
+    use super::{ApprovalSource, decode, select};
 
     #[test]
     fn the_pairing_grant_is_the_product_path() {
@@ -84,5 +114,39 @@ mod tests {
     fn no_approval_anywhere_is_reported_rather_than_invented() {
         assert_eq!(select(None, None), ApprovalSource::None);
         assert_eq!(select(Some(""), Some("")), ApprovalSource::None);
+    }
+
+    #[test]
+    fn a_hex_approval_decodes_to_its_bytes() {
+        assert_eq!(decode("a1ff00"), Some(vec![0xa1, 0xff, 0x00]));
+        assert_eq!(
+            decode("A1FF"),
+            Some(vec![0xa1, 0xff]),
+            "case does not matter"
+        );
+        assert_eq!(
+            decode(" a1ff\n"),
+            Some(vec![0xa1, 0xff]),
+            "a trailing newline from `cat` or an editor is not part of it"
+        );
+    }
+
+    /// Anything that is not exactly hex is refused whole, not decoded as far as
+    /// it goes: a prefix of an approval is not an approval.
+    #[test]
+    fn anything_but_hex_is_refused_rather_than_repaired() {
+        for (malformed, why) in [
+            ("", "empty"),
+            ("   ", "only whitespace"),
+            ("a1f", "an odd number of digits"),
+            ("zz", "not hex digits"),
+            ("0x", "a radix prefix"),
+            ("+f", "a sign, which u8::from_str_radix would accept"),
+            ("-1", "a sign"),
+            ("a1 ff", "whitespace inside"),
+            ("a1\u{e9}", "a non-ASCII pair, in an even number of bytes"),
+        ] {
+            assert_eq!(decode(malformed), None, "{malformed:?} ({why}) decoded");
+        }
     }
 }

@@ -44,7 +44,9 @@ mod linux {
         Capabilities, Pairing, PeerSession, ReliableControl, Role, VideoCodec,
         load_pairing_from_environment, parse_stun_servers,
     };
-    use openstream_machine_service::approval::{ApprovalSource, select as select_approval};
+    use openstream_machine_service::approval::{
+        ApprovalSource, decode as decode_hex_approval, select as select_approval,
+    };
 
     use openstream_host_ipc::lifecycle::{Action, Event, Lifecycle};
     use openstream_host_ipc::protocol::{BrokerEvent, CaptureParams, ServiceRequest};
@@ -96,23 +98,10 @@ mod linux {
     /// grant -- a service that could mint its own would defeat the point of
     /// having one.
     fn decode_approval(hex: &str, source: &str) -> Vec<u8> {
-        let hex = hex.trim();
-        if hex.is_empty() || hex.len() % 2 != 0 {
+        decode_hex_approval(hex).unwrap_or_else(|| {
             eprintln!("machine-service: the {source} approval is not valid hex; ignoring");
-            return Vec::new();
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.as_bytes().chunks_exact(2) {
-            let Ok(text) = std::str::from_utf8(pair) else {
-                return Vec::new();
-            };
-            let Ok(byte) = u8::from_str_radix(text, 16) else {
-                eprintln!("machine-service: the {source} approval is not valid hex; ignoring");
-                return Vec::new();
-            };
-            bytes.push(byte);
-        }
-        bytes
+            Vec::new()
+        })
     }
 
     /// The session approval to relay to the broker.
