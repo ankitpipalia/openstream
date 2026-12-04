@@ -40,6 +40,11 @@ pub mod code {
     /// issue, or none at all. Distinct from a protocol violation: the message
     /// was well formed, the authority behind it was not.
     pub const UNAUTHORISED: u16 = 12;
+    /// `CaptureError`: the approval verified, but the session's grant does not
+    /// include capture -- the operator's ceiling, the approval or the request
+    /// left it out -- so the screen was not opened. Distinct from
+    /// [`UNAUTHORISED`]: the authority is genuine and does not allow this.
+    pub const NOT_GRANTED: u16 = 13;
     /// `Closed`: the service asked to close the capture.
     pub const CLOSED_ON_REQUEST: u16 = 0;
     /// `Closed`: the service is shutting the broker connection down.
@@ -51,7 +56,8 @@ pub mod code {
 #[derive(Debug, Clone, Copy)]
 pub struct BrokerPolicy {
     /// The most any session may ever be granted, before the per-seat clamp
-    /// narrows it further. Defaults to everything the broker models.
+    /// narrows it further. Defaults to nothing, under which every capture is
+    /// refused.
     pub ceiling: Capabilities,
     /// How often [`serve_connection`] polls the source for frames. Small, for
     /// low latency; the source itself paces real frame production.
@@ -290,6 +296,9 @@ fn system_now_ms() -> u64 {
 /// they did not write, and the failure they would notice is the one where it is
 /// *narrower* than intended, not wider.
 ///
+/// A ceiling without `capture` refuses every session, because opening a
+/// capture is using it: `keyboard,mouse` alone allows nothing.
+///
 /// This is read from the root broker's own environment, which is set by its
 /// systemd unit. The machine service runs as a different, unprivileged user and
 /// cannot write it -- which is the whole point: the ceiling has to come from
@@ -343,6 +352,24 @@ fn seat_ceiling(seat: Seat) -> Capabilities {
 /// ceiling and then to what the current seat may expose.
 fn effective_grant(requested: Capabilities, ceiling: Capabilities, seat: Seat) -> Capabilities {
     requested.clamped_to(ceiling).clamped_to(seat_ceiling(seat))
+}
+
+/// Which narrowing step left capture out of a session's grant, worded for the
+/// operator reading the refusal: the usual cause is a setting they can change.
+fn why_no_capture(
+    ceiling: Capabilities,
+    approved: Capabilities,
+    requested: Capabilities,
+) -> &'static str {
+    if !ceiling.contains(Capabilities::CAPTURE) {
+        "the operator's ceiling (OPENSTREAM_BROKER_CEILING) does not include capture"
+    } else if !approved.contains(Capabilities::CAPTURE) {
+        "the session's approval does not include capture"
+    } else if !requested.contains(Capabilities::CAPTURE) {
+        "the service did not ask for capture"
+    } else {
+        "the seat does not allow capture"
+    }
 }
 
 /// The synchronous broker state machine for one service connection.
@@ -638,13 +665,30 @@ impl BrokerSession {
                         message: "this connection is serving a different session".into(),
                     }];
                 }
-                self.session_id = Some(approved.session_id.clone());
 
                 // Four ceilings, narrowest wins: what the operator allows on
                 // this machine, what the seat can ever expose, what the
                 // approval actually granted, and what the service asked for.
                 let ceiling =
                     effective_grant(approved.capabilities, self.policy.ceiling, params.seat);
+                let granted = requested.clamped_to(ceiling);
+                // Opening a capture is using the capture capability: what
+                // leaves here is the screen. So a grant without it is refused
+                // before the source is opened, the session bound or a
+                // capability issued. This used to compute the grant and then
+                // open the source regardless, so a broker whose operator had
+                // granted nothing -- the default, with no ceiling set --
+                // streamed the screen to any approved session.
+                if !granted.contains(Capabilities::CAPTURE) {
+                    let reason =
+                        why_no_capture(self.policy.ceiling, approved.capabilities, requested);
+                    eprintln!("openstream-host-broker: refusing capture; {reason}");
+                    return vec![BrokerEvent::CaptureError {
+                        code: code::NOT_GRANTED,
+                        message: format!("capture is not granted: {reason}"),
+                    }];
+                }
+                self.session_id = Some(approved.session_id.clone());
                 let grant = match self.grant {
                     Some(existing) => existing,
                     None => {
@@ -663,7 +707,7 @@ impl BrokerSession {
                 self.requested = requested;
                 self.approved_capabilities = approved.capabilities;
                 self.seat = params.seat;
-                self.granted = requested.clamped_to(ceiling);
+                self.granted = granted;
                 match frames.open(params) {
                     Ok(opened) => {
                         self.capturing = true;
@@ -790,7 +834,10 @@ impl BrokerSession {
         I: InputSink,
     {
         let mut events = Vec::new();
-        if !self.capturing {
+        // An open sets `capturing` only under a grant that includes capture.
+        // Checked again here, where frames leave, so that no later path that
+        // sets it can put the screen on the wire without that capability.
+        if !self.capturing || !self.granted.contains(Capabilities::CAPTURE) {
             return events;
         }
         while let Some(frame) = frames.next_frame() {
@@ -1663,7 +1710,11 @@ mod tests {
     }
 
     /// A broker that has not been told what the operator allows has not been
-    /// told it may hand out the keyboard.
+    /// told it may show anyone the screen, let alone hand out the keyboard.
+    ///
+    /// This used to expect `CaptureStarted` with an empty grant: the source
+    /// was opened and its frames streamed anyway, because capture was
+    /// computed into the grant and then never checked.
     #[test]
     fn a_default_policy_grants_nothing() {
         assert_eq!(BrokerPolicy::default().ceiling, Capabilities::none());
@@ -1671,26 +1722,160 @@ mod tests {
         let mut session = session_with(BrokerPolicy::default(), authority());
         let mut frames = FakeFrameSource::default();
         let mut input = FakeInputSink::default();
+        let events = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approval(Capabilities::all()),
+            Capabilities::all(),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::NOT_GRANTED,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+        assert!(frames.opened.is_empty(), "the screen must not be opened");
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert_eq!(
+            session.granted(),
+            Capabilities::none(),
+            "an unconfigured broker must grant nothing, even to a User seat"
+        );
+        // Nor was a capability issued to inject under.
         session.handle_request(
-            ServiceRequest::Hello {
-                protocol: PROTOCOL_VERSION,
+            ServiceRequest::Input {
+                token_id: TEST_GRANT,
+                payload: vec![1, 2, 3],
             },
             &mut frames,
             &mut input,
         );
-        let grant = open_and_take_grant(
+        assert!(input.injected.is_empty());
+    }
+
+    /// Capture left out at any step of the narrowing keeps the screen closed.
+    /// An operator who writes `keyboard,mouse` has not allowed it to be seen,
+    /// and neither has an approval or a request that leaves capture out.
+    #[test]
+    fn a_grant_without_capture_never_opens_the_screen() {
+        let all = Capabilities::all();
+        let input_only = Capabilities::KEYBOARD.with(Capabilities::MOUSE);
+        // Where capture is left out: the ceiling, the approval, the request.
+        let cases = [
+            ("the operator's ceiling", input_only, all, all),
+            ("the approval", all, input_only, all),
+            ("the request", all, all, input_only),
+        ];
+        for (step, ceiling, approved, requested) in cases {
+            let policy = BrokerPolicy {
+                ceiling,
+                ..BrokerPolicy::default()
+            };
+            let mut session = session_with(policy, authority());
+            let mut frames = FakeFrameSource::default();
+            let mut input = FakeInputSink::default();
+            let events = open(
+                &mut session,
+                &mut frames,
+                &mut input,
+                &approval(approved),
+                requested,
+                Seat::User,
+            );
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [BrokerEvent::CaptureError {
+                        code: code::NOT_GRANTED,
+                        ..
+                    }]
+                ),
+                "capture left out by {step} must be refused, got {events:?}"
+            );
+            assert!(
+                frames.opened.is_empty(),
+                "capture left out by {step} must not open the source"
+            );
+            assert_eq!(session.granted(), Capabilities::none(), "{step}");
+        }
+    }
+
+    /// A refusal binds nothing, so the same connection can still open a
+    /// capture once it asks for one.
+    #[test]
+    fn a_refused_open_leaves_the_connection_usable() {
+        let (mut session, mut frames, mut input) = handshaken();
+        let approved = approval(Capabilities::all());
+        let keys_only = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approved,
+            Capabilities::KEYBOARD,
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                keys_only.as_slice(),
+                [BrokerEvent::CaptureError {
+                    code: code::NOT_GRANTED,
+                    ..
+                }]
+            ),
+            "got {keys_only:?}"
+        );
+        assert_eq!(session.approved_session(), None);
+
+        let events = open(
+            &mut session,
+            &mut frames,
+            &mut input,
+            &approved,
+            Capabilities::CAPTURE.with(Capabilities::KEYBOARD),
+            Seat::User,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BrokerEvent::CaptureStarted {
+                    token_id: TEST_GRANT,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+        assert_eq!(frames.opened.len(), 1);
+    }
+
+    /// Frames leave only under a grant that includes capture, so a later path
+    /// that set `capturing` without checking still could not stream the
+    /// screen.
+    #[test]
+    fn pump_forwards_nothing_without_capture_in_the_grant() {
+        let (mut session, mut frames, mut input) = handshaken();
+        open_and_take_grant(
             &mut session,
             &mut frames,
             &mut input,
             Capabilities::all(),
             Seat::User,
         );
-        assert_eq!(grant, TEST_GRANT);
-        assert_eq!(
-            session.granted(),
-            Capabilities::none(),
-            "an unconfigured broker must grant nothing, even to a User seat"
-        );
+        frames.queued.push_back(EncodedFrame {
+            sequence: 0,
+            timestamp_us: 0,
+            keyframe: true,
+            data: vec![1],
+        });
+        // No request can reach this state any more, so set it directly.
+        session.granted = Capabilities::KEYBOARD;
+        assert!(session.pump(&mut frames, &mut input).is_empty());
+        assert_eq!(frames.queued.len(), 1, "the frame must stay queued");
     }
 
     /// The operator's ceiling is read from the root broker's environment, so a

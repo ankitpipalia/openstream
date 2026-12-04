@@ -192,6 +192,12 @@ Environment=OPENSTREAM_BROKER_DEVICE_ID=<the id printed above>
 Environment=OPENSTREAM_BROKER_GRANT_KEY_FILE=/etc/openstream/grant.key
 ```
 
+Set `OPENSTREAM_BROKER_CEILING` too, and include `capture` in it. The broker
+grants nothing while it is unset, and every session opens a capture, so a
+ceiling without `capture` refuses every session before the screen is read.
+`capture,keyboard,mouse` is what typing the OS password at the login screen
+needs.
+
 The broker refuses to start against a key it cannot trust, and the checks are
 deliberately stricter than "mode 0600": the file must be **owned by the broker's
 own user**, be a regular file, be opened without following symlinks, and sit

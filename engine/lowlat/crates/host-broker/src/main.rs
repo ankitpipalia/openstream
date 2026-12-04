@@ -75,7 +75,9 @@ async fn run() -> std::io::Result<()> {
     // grant must not be decided by the network-facing process asking.
     //
     // Unset means nothing is granted. A broker that has not been told what the
-    // operator allows has not been told it may hand out the keyboard.
+    // operator allows has not been told it may show anyone the screen, let
+    // alone hand out the keyboard: without `capture` in the ceiling, every
+    // session is refused before the scanout is opened.
     let ceiling = match std::env::var("OPENSTREAM_BROKER_CEILING") {
         Ok(spec) => openstream_host_broker::session::parse_ceiling(&spec).map_err(|error| {
             std::io::Error::new(
