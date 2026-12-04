@@ -63,6 +63,14 @@ those set, a non-root (uid 1000) consumer connected to the root broker (socket
 came up `root:<gid> 0660`) and captured the live session end to end
 (`{"frames":4,"bytes":70125,"keyframes":1,"streaming":true}`).
 
+**What the broker may grant is capped by `OPENSTREAM_BROKER_CEILING`** (in
+`/etc/openstream/broker.env` for a packaged install), and while it is unset the
+broker grants nothing. Include `capture`: every session opens a capture, so a
+ceiling without it -- `keyboard,mouse` on its own, say -- refuses every session
+before the scanout is read. For the login-screen flow below set
+`capture,keyboard,mouse`; the broker still never grants clipboard or gamepad at
+the greeter, whatever the ceiling allows.
+
 ## Runtime evidence (2026-09-16, GTX 970 / KDE Wayland)
 
 The `broker_smoke` example (an unprivileged consumer that talks to the broker

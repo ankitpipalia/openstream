@@ -332,7 +332,12 @@ OPENSTREAM_BROKER_SOCKET_GID=$service_gid
 # What this machine's operator permits, as a comma-separated list of
 # capture, keyboard, mouse, gamepad, clipboard. Commented out means nothing is
 # granted: a broker that has not been told what is allowed has not been told it
-# may hand out the keyboard.
+# may show anyone the screen, let alone hand out the keyboard.
+#
+# Include capture. Every session opens a capture, so a list without it --
+# keyboard,mouse on its own, say -- refuses every session before the screen is
+# read. capture,keyboard,mouse is what typing a password at the login screen
+# needs; the broker never grants clipboard or gamepad there, whatever this says.
 #OPENSTREAM_BROKER_CEILING=capture,keyboard,mouse
 
 # Written by \`openstream-enrol\`. Until both are set the broker starts and
@@ -386,7 +391,8 @@ device id for the broker:
                      --public-key "\$YOUR_KEY_HEX" < access-token.txt
 
 Then set, in /etc/openstream/broker.env:
-  OPENSTREAM_BROKER_CEILING   what this machine may ever grant
+  OPENSTREAM_BROKER_CEILING   what this machine may ever grant; without
+                              capture in it, every session is refused
 and in /etc/openstream/machine-service.env:
   OPENSTREAM_SIGNAL_ORIGIN    the control plane
   OPENSTREAM_PAIRING_FILE     where the session pairing is written
