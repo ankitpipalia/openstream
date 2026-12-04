@@ -327,7 +327,9 @@ pub enum BrokerEvent {
         /// Short human-readable detail, no secrets.
         message: String,
     },
-    /// Capture stopped in response to a `CloseCapture` or a lost source.
+    /// Capture stopped in response to a `CloseCapture` or a lost source, or
+    /// because the broker withdrew it: the approval it ran under expired, or
+    /// a re-open was refused.
     Closed {
         /// Stable reason code.
         reason: u16,
