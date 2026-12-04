@@ -20,6 +20,13 @@ path = "src/main.rs"
 name = "openstream_machine_service"
 path = "src/lib.rs"
 
+# The broker smoke test. Its verdicts -- which broker reply passes in which mode,
+# and the exit status each one ends with -- are unit-tested, and `test = true`
+# makes `cargo test` run those tests rather than only compile the example.
+[[example]]
+name = "broker_smoke"
+test = true
+
 [dependencies]
 openstream-host-ipc = { workspace = true }
 tokio = { workspace = true }

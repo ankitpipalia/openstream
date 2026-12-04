@@ -81,22 +81,110 @@ i.e. `SO_PEERCRED` admit(root) -> handshake -> `OpenCapture` -> DRM scanout
 the IPC. (The frame count is low because the desktop was static; the encoder
 skips unchanged content. Throughput/latency profiling is a separate step.)
 
+That run predates the broker's approval check. The broker now opens a capture
+only under a verified session approval, so the same run needs one today, and
+the summary line also names the mode and the outcome. See the acceptance
+procedure below.
+
 ## Acceptance procedure
+
+### The smoke test: `broker_smoke`
+
+`broker_smoke` is an example in the `openstream-machine-service` crate. It
+talks to the broker exactly as the machine service does, asks it to open a
+capture on the current seat, and runs in one of two modes:
+
+- **Probe** (`--probe`) presents no approval, and passes when the broker
+  refuses it as unauthorised (`CaptureError` code 12). That proves the socket,
+  the peer-credential check, the handshake and the approval check are live, and
+  needs nothing but a running broker.
+- **Approval** (no argument) presents a real session approval, and passes when
+  encoded frames, including a keyframe, come back. It never falls back to a
+  probe: with no usable approval it stops before contacting the broker.
+
+**Where the approval comes from.** The control plane issues one when a Secure
+Connect request to this machine is approved: the `session_grant` in the host's
+credential, a hex-encoded `SessionGrant` tagged with this machine's grant key.
+The host carries it into the pairing file it hands the machine service, and
+`broker_smoke` reads it from the same places the service does: the
+`session_grant` in the pairing file named by `OPENSTREAM_PAIRING_FILE`, or, when
+that carries none, the hex in `OPENSTREAM_SESSION_APPROVAL`. Like the service,
+it cannot mint an approval. The broker accepts one only:
+
+- tagged with the key in `OPENSTREAM_BROKER_GRANT_KEY_FILE` and addressed to
+  the device in `OPENSTREAM_BROKER_DEVICE_ID`, so the machine has to be
+  enrolled first (see "Enrolling a machine for pre-login hosting" in
+  `docs/BUILD.md`);
+- inside its validity window, an hour from when the control plane issued it;
+- while no other connection is using it. Stop the machine service while the
+  smoke test runs. The test does not use the approval up: once it exits, the
+  service can present the same one.
+
+**The ceiling must include `capture`.** `OPENSTREAM_BROKER_CEILING` (in
+`/etc/openstream/broker.env` on a packaged install) caps what the broker grants,
+and the broker will not open a capture whose grant leaves `capture` out: it
+refuses with `CaptureError` code 13, which `broker_smoke` reports as exit 21.
+Unset, the ceiling grants nothing. Use `capture,keyboard,mouse` for the
+login-screen flow.
+
+The exit status says which mode ran and what happened, and the last line on
+stdout says the same as one JSON object:
+
+| Status | Mode | What happened |
+|---|---|---|
+| 0 | probe | the broker refused the missing approval as unauthorised (code 12) |
+| 0 | approval | capture started, and frames and a keyframe arrived |
+| 2 | either | no verdict: the broker was unreachable, dropped this account at its peer check, failed the handshake or did not answer |
+| 10 | probe | the broker opened a capture with no approval: the boundary is absent |
+| 11 | probe | the broker refused, but not as unauthorised |
+| 20 | approval | the approval was refused (code 12); the broker's journal names the reason |
+| 21 | approval | the approval verified, but capture is not granted (code 13) |
+| 22 | approval | the approval verified and capture was granted, but the capture did not open (another code; 1 is no capturable seat) |
+| 23 | approval | capture started, but no frames or no keyframe arrived |
+| 64 | either | usage: a bad argument, or approval mode with no usable approval; nothing was sent |
+
+Build it once, and install it where the account the broker admits can run it.
+That is the account in `OPENSTREAM_BROKER_SERVICE_UID`: root during bring-up,
+`openstream` on a packaged install. The broker drops any other account at its
+peer check, which `broker_smoke` reports as exit 2.
+
+```
+cd engine/lowlat
+cargo build --release --locked -p openstream-machine-service --example broker_smoke
+sudo install -m 0755 target/release/examples/broker_smoke /usr/local/bin/openstream-broker-smoke
+```
+
+It uses `/run/openstream/broker.sock` unless `OPENSTREAM_BROKER_SOCKET` says
+otherwise.
 
 ### 1. Pre-login capture (greeter)
 
 With the broker installed and the box at the display-manager greeter (no user
-logged in):
+logged in), run both modes as the account the broker admits (`openstream`
+here):
 
 ```
-# The broker runs at boot as a system service; confirm the seat is the greeter
-# and that capture works there. broker_smoke is an example in the
-# openstream-machine-service crate (target/release/examples/broker_smoke).
+# The broker runs at boot as a system service; confirm the seat is the greeter.
 cat /run/systemd/sessions/$(sed -n 's/^ACTIVE=//p' /run/systemd/seats/seat0)  # CLASS=greeter
-OPENSTREAM_BROKER_SOCKET=/run/openstream/broker.sock \
-  cargo run --release -p openstream-machine-service --example broker_smoke
-  # expects "current seat is Greeter" and streaming: true
+
+# 1a. The boundary is live: no approval, so the broker must refuse.
+sudo -u openstream openstream-broker-smoke --probe
+  # expects exit 0 and {"mode": "probe", "outcome": "boundary_live", "code": 12}
+
+# 1b. Capture under a real approval. The pairing file is the one named by
+# OPENSTREAM_PAIRING_FILE in /etc/openstream/machine-service.env; it must be
+# owned by the account running the test, with no group or other permissions.
+sudo systemctl stop openstream-machine-service
+sudo -u openstream env OPENSTREAM_PAIRING_FILE=/path/to/pairing.json \
+  openstream-broker-smoke
+  # expects "current seat is Greeter", exit 0 and "streaming": true
+sudo systemctl start openstream-machine-service
 ```
+
+On a machine with no capturable scanout, such as a VM, 1b ends with exit 22 or
+23: the approval verified and capture was granted, but nothing was captured.
+That shows the approval reaches the broker and is accepted. It does not show
+capture.
 
 A reboot brings the box here automatically; SSH is available pre-login, so the
 capture can be checked before anyone logs in.
